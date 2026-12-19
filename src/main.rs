@@ -1,0 +1,140 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod api;
+mod app_routing;
+mod args;
+mod config;
+mod core;
+mod profile_store;
+mod system_proxy;
+mod tun_state;
+mod ui;
+
+use api::ApiServer;
+use args::Args;
+use clap::Parser;
+use config::load_config;
+use std::path::PathBuf;
+use ui::webview;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+
+    let config_path = resolve_config_path(args.config)?;
+    #[cfg(windows)]
+    if !args.headless && relaunch_for_saved_tun(&config_path) {
+        return Ok(());
+    }
+    let mut config = load_config(config_path.to_string_lossy().as_ref())?;
+
+    normalize_core_config(&mut config);
+    let normalized_yaml = serde_yaml::to_string(&config)?;
+    let existing_yaml = std::fs::read_to_string(&config_path).unwrap_or_default();
+    if existing_yaml != normalized_yaml {
+        std::fs::write(&config_path, normalized_yaml)?;
+    }
+
+    // 先绑定本实例的管理端口，再打开 WebView。界面通过 /api/core/start 启动内核。
+    let api_server = ApiServer::new("127.0.0.1", 9090, config, config_path);
+    let listener =
+        tokio::net::TcpListener::bind((api_server.host.as_str(), api_server.port)).await?;
+    let shutdown = api_server.clone();
+
+    println!("Starting Clash Meow API server on 127.0.0.1:9090");
+    let api_task = tokio::spawn(async move {
+        if let Err(e) = api_server.run(listener).await {
+            eprintln!("API server error: {}", e);
+        }
+    });
+    let result = if args.headless {
+        tokio::signal::ctrl_c().await.map_err(Into::into)
+    } else {
+        webview::run()
+    };
+    api_task.abort();
+    shutdown.shutdown().await?;
+    result
+}
+
+pub(crate) fn normalize_core_config(config: &mut config::Config) {
+    // Only a local UI action may enable the adapter. Do not inherit enable from a subscription.
+    config.tun.get_or_insert_with(Default::default).enable = false;
+    let controller_conflicts_with_manager = config
+        .external_controller
+        .as_deref()
+        .map(|value| {
+            value.trim().is_empty() || value.trim().trim_end_matches('/').ends_with(":9090")
+        })
+        .unwrap_or(true);
+    if controller_conflicts_with_manager {
+        config.external_controller = Some("127.0.0.1:9091".to_owned());
+    }
+    if config.redir_port != 0 {
+        config.redir_port = 0;
+    }
+}
+
+fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(path) = explicit {
+        if path.is_absolute() {
+            return Ok(path);
+        }
+        return Ok(std::env::current_dir()?.join(path));
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(current_dir) = std::env::current_dir() {
+        candidates.push(current_dir.join("config.yaml"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.insert(0, dir.join("config.yaml"));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            "config.yaml not found; place it beside clash-meow.exe or pass --config PATH".into()
+        })
+}
+
+// Ask Windows for its normal UAC prompt only when the user last left TUN on.
+// Declining the prompt still opens the desktop with the adapter off.
+#[cfg(windows)]
+fn relaunch_for_saved_tun(config: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::{w, PCWSTR},
+        Win32::UI::{
+            Shell::{IsUserAnAdmin, ShellExecuteW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+    if unsafe { IsUserAnAdmin().as_bool() } || !tun_state::TunState::load(config).snapshot().saved {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let args: Vec<u16> = "--config \""
+        .encode_utf16()
+        .chain(config.as_os_str().encode_wide())
+        .chain("\"\0".encode_utf16())
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+        .0 as isize
+            > 32
+    }
+}

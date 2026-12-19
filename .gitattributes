@@ -1,0 +1,11 @@
+* text=auto
+*.rs text eol=lf
+*.lock text eol=lf
+*.toml text eol=lf
+*.sh text eol=lf
+*.js text eol=lf
+*.cjs text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.ico binary
+*.hexstr -text

@@ -1,0 +1,44 @@
+# Clash Meow
+
+Clash Meow 是一款面向 Windows x64 的桌面代理客户端。Rust 管理器启动独立的 Meow 内核，通过本地控制接口管理订阅、节点、系统代理和 TUN。界面基于 WebView2，交互参考 Clash Verge。
+
+## 主要功能
+
+- 导入订阅链接或本地 YAML，更新和切换配置。
+- 在策略组中选择节点、测试延迟，查看连接、规则和日志。
+- 切换规则、全局和直连模式，管理 Windows 系统代理和 TUN。
+- 按应用设置白名单或黑名单，支持从正在运行的进程中选择程序。
+- 通过通知区域托盘显示窗口或退出，下次启动可恢复此前启用的 TUN。
+- 为符合条件的 VLESS Vision 节点预先建立一条短时连接，减少连续访问时的握手等待。可在设置中关闭。
+
+## 从源码运行
+
+在 Windows x64 上安装 [构建依赖](BUILD.md)，然后从项目根目录运行 PowerShell 命令。
+
+```powershell
+.\build-core.ps1 -Test
+.\package.bat
+.\clash-meow-windows-x64\clash-meow.exe
+```
+
+首次运行使用空白直连配置。打开「订阅」导入并启用自己的配置，再到「代理节点」选择节点。使用 TUN 需要管理员权限。关闭窗口后程序会继续在托盘运行。
+
+[使用说明](defaults/README.md) · [构建与测试](BUILD.md) · [Windows 打包](package-guide.md)
+
+## 目录
+
+| 位置 | 内容 |
+| --- | --- |
+| `src/` | 进程管理、本地 API、桌面窗口、托盘与系统集成 |
+| `frontend/` | WebView2 使用的 HTML、CSS 和 JavaScript |
+| `meow-rs-core/` | Meow 0.32.0 应用入口、定制代理模块及上游许可文件 |
+| `defaults/` | 发布包使用的空白配置和说明 |
+
+## 本地数据
+
+运行目录的 `config.yaml` 和 `data/` 可能包含订阅地址、节点凭据和个人偏好。它们不随源码分发。请使用打包脚本生成的 ZIP 分享程序，避免直接压缩已使用过的运行目录。
+
+## 上游项目
+
+- [Meow](https://github.com/meow-rs/meow-rs) 提供代理内核。[上游许可](meow-rs-core/official-release/meow-v0.32.0-x86_64-pc-windows-msvc/LICENSE) 随源码保留。
+- Windows TUN 使用 [Wintun](https://www.wintun.net/)，构建脚本在缺少驱动时下载并校验官方 x64 文件。[Wintun 预编译文件许可](meow-rs-core/official-release/meow-v0.32.0-x86_64-pc-windows-msvc/LICENSE.wintun.txt) 随发布包提供。
