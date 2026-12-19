@@ -16,3 +16,13 @@ tar -tf .\clash-meow-windows-x64.zip
 ```
 
 不要直接上传本机运行目录、`data/`、运行日志或正在使用的 `config.yaml`。
+
+## 生成安装程序
+
+运行 `.\package.bat` 后，使用带简体中文语言文件的 Inno Setup 7 编译安装脚本。将编译器目录加入当前终端的 PATH 后执行以下命令。
+
+```powershell
+ISCC.exe .\setup.iss
+```
+
+输出文件为 `Clash-Meow-0.1.0-windows-x64-Setup.exe`。安装程序只复制清单里的运行文件，从 `defaults/` 读取空白配置和使用说明。默认安装位置为 `%LOCALAPPDATA%\Programs\Clash Meow`。同目录升级和卸载都会保留已有的 `config.yaml` 与 `data/`。

@@ -2,6 +2,15 @@
 
 Clash Meow 是一款面向 Windows x64 的桌面代理客户端。Rust 管理器启动独立的 Meow 内核，通过本地控制接口管理订阅、节点、系统代理和 TUN。界面基于 WebView2，交互参考 Clash Verge。
 
+## 下载
+
+前往 [GitHub Releases](https://github.com/Relic0Star/clash-meow/releases/latest) 下载 Windows x64 版本。
+
+- **安装版** 选择文件名以 `-Setup.exe` 结尾的安装程序，按向导完成安装。
+- **绿色版** 选择文件名以 `-windows-x64.zip` 结尾的压缩包，完整解压到可写目录后运行 `clash-meow.exe`。
+
+两个版本都使用空白直连配置。首次使用请在「订阅」中导入自己的配置。安装程序未签名，发布页提供 SHA-256 校验文件。
+
 ## 主要功能
 
 - 导入订阅链接或本地 YAML，更新和切换配置。
