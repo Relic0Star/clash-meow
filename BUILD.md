@@ -26,13 +26,15 @@
 
 ## 回归测试
 
-请先退出正在运行的 Clash Meow，释放本地管理端口 9090。以下测试使用独立临时配置。
+以下测试使用独立临时配置。桌面客户端占用 9090 时，可将前两个测试的环境变量 `MEOW_TEST_PORT` 设为其他空闲本机端口。订阅测试需要 9090 空闲。
 
 ```powershell
 node verify-proxy-view.cjs
 node verify-app-routing.cjs
 .\verify-subscription.ps1
 ```
+
+安装好 Node.js 的 Playwright 模块和 Microsoft Edge 后，可运行 `node verify-preferences.cjs`。该脚本使用独立的本机管理端口，检查四种语言、偏好持久化、启动检查和更新提示。添加 `--live` 时请显式传入程序目录，例如 `node verify-preferences.cjs clash-meow-windows-x64 --live`，以同时验证 GitHub 发布接口。
 
 ## Vision 预连接
 

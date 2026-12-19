@@ -5,10 +5,12 @@ mod app_routing;
 mod args;
 mod config;
 mod core;
+mod language;
 mod profile_store;
 mod system_proxy;
 mod tun_state;
 mod ui;
+mod updates;
 
 use api::ApiServer;
 use args::Args;
@@ -27,6 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let mut config = load_config(config_path.to_string_lossy().as_ref())?;
+    language::load(&config_path);
 
     normalize_core_config(&mut config);
     let normalized_yaml = serde_yaml::to_string(&config)?;
@@ -36,7 +39,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 先绑定本实例的管理端口，再打开 WebView。界面通过 /api/core/start 启动内核。
-    let api_server = ApiServer::new("127.0.0.1", 9090, config, config_path);
+    let api_server = ApiServer::new(
+        "127.0.0.1",
+        args.api_port.unwrap_or(9090),
+        config,
+        config_path,
+    );
     let listener =
         tokio::net::TcpListener::bind((api_server.host.as_str(), api_server.port)).await?;
     let shutdown = api_server.clone();

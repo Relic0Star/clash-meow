@@ -13,7 +13,7 @@ $files = [ordered]@{
   'config.yaml' = 'defaults\config.yaml'
   'README.md' = 'defaults\README.md'
 }
-foreach ($name in 'index.html','meow.css','meow.js','tauri-bridge.js') {
+foreach ($name in 'index.html','meow.css','meow.js','i18n.js','tauri-bridge.js') {
   $files["frontend/$name"] = "frontend\$name"
 }
 foreach ($file in $files.Values) {

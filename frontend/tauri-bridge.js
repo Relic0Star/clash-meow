@@ -115,7 +115,7 @@
     'plugin:event|unlisten': ({ event, eventId }) => unregister(event, eventId),
     'plugin:event|emit': ({ event, payload }) => emit(event, payload),
     'plugin:event|emit_to': ({ event, payload }) => emit(event, payload),
-    get_embedded_server_port: async () => 9090,
+    get_embedded_server_port: async () => Number(location.port)||9090,
     get_app_dir: async () => API,
     get_system_hostname: async () => location.hostname || 'localhost',
     get_runtime_state: async () => {

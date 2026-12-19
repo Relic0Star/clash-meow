@@ -10,7 +10,8 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const vm = require('node:vm');
 
-const origin = 'http://127.0.0.1:9090';
+const managerPort = Number(process.env.MEOW_TEST_PORT || 9090);
+const origin = 'http://127.0.0.1:' + managerPort;
 const directory = path.resolve(__dirname, process.argv[2] || 'clash-meow-windows-x64');
 
 async function unusedPort(port = 0) {
@@ -22,7 +23,7 @@ async function unusedPort(port = 0) {
 }
 
 async function verify() {
-  await unusedPort(9090);
+  await unusedPort(managerPort);
   const controller = '127.0.0.1:' + await unusedPort();
   const mixedPort = await unusedPort();
   const exe = path.join(directory, 'clash-meow.exe');
@@ -42,11 +43,11 @@ proxies:
 proxy-groups:
   - { name: "选 择+", type: select, proxies: [A, B, DIRECT] }
   - { name: "外层", type: select, proxies: ["选 择+", DIRECT] }
-  - { name: "自动", type: url-test, proxies: [A, B], url: "http://127.0.0.1:9090/health", interval: 300 }
+  - { name: "自动", type: url-test, proxies: [A, B], url: "${origin}/health", interval: 300 }
 rules: ["MATCH,DIRECT"]
 `;
   fs.writeFileSync(config, yaml);
-  const app = spawn(exe, ['--headless', '--config', config], { cwd, windowsHide: true, stdio: 'ignore' });
+  const app = spawn(exe, ['--headless', '--api-port', String(managerPort), '--config', config], { cwd, windowsHide: true, stdio: 'ignore', env: {...process.env, LOCALAPPDATA: cwd} });
   let owned = false;
   try {
     for (let i = 0; i < 80 && app.exitCode === null; i++) {

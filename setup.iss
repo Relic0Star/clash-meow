@@ -1,5 +1,5 @@
 #define MyAppName "Clash Meow"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppExeName "clash-meow.exe"
 #define RepoURL "https://github.com/Relic0Star/clash-meow"
 #define PackageDir "clash-meow-windows-x64"
@@ -35,7 +35,9 @@ RestartApplications=no
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -49,6 +51,7 @@ Source: "{#PackageDir}\LICENSE.wintun.txt"; DestDir: "{app}"; Flags: ignoreversi
 Source: "{#PackageDir}\LICENSE.meow.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\frontend\index.html"; DestDir: "{app}\frontend"; Flags: ignoreversion
 Source: "{#PackageDir}\frontend\meow.js"; DestDir: "{app}\frontend"; Flags: ignoreversion
+Source: "{#PackageDir}\frontend\i18n.js"; DestDir: "{app}\frontend"; Flags: ignoreversion
 Source: "{#PackageDir}\frontend\meow.css"; DestDir: "{app}\frontend"; Flags: ignoreversion
 Source: "{#PackageDir}\frontend\tauri-bridge.js"; DestDir: "{app}\frontend"; Flags: ignoreversion
 Source: "defaults\config.yaml"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
@@ -62,3 +65,19 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 [Run]
 Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
 
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  FileName, Locale: String;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  FileName := ExpandConstant('{app}\data\language.json');
+  if FileExists(FileName) then Exit;
+  if ActiveLanguage = 'english' then Locale := 'en'
+  else if ActiveLanguage = 'japanese' then Locale := 'ja'
+  else if ActiveLanguage = 'chinesetraditional' then Locale := 'zh-TW'
+  else Locale := 'zh-CN';
+  if ForceDirectories(ExtractFileDir(FileName)) then
+    SaveStringToFile(FileName, '"' + Locale + '"', False);
+end;

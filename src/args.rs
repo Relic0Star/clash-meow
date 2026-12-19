@@ -20,4 +20,8 @@ pub struct Args {
     /// Start only the local API server without opening a desktop window
     #[arg(long)]
     pub headless: bool,
+
+    /// Override the loopback management port for an isolated headless instance.
+    #[arg(long, requires = "headless", value_parser = clap::value_parser!(u16).range(1..))]
+    pub api_port: Option<u16>,
 }

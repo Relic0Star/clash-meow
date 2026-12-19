@@ -120,6 +120,15 @@ impl ApiServer {
             )
             .route("/*path", any(serve_frontend_file))
             .route("/health", get(health))
+            .route("/api/language", axum::routing::put(set_language))
+            .route(
+                "/api/updates/check",
+                axum::routing::post(crate::updates::check),
+            )
+            .route(
+                "/api/updates/open",
+                axum::routing::post(crate::updates::open_release),
+            )
             .route("/version", get(core_version))
             .route("/proxies", get(core_proxies))
             .route("/rules", get(core_rules))
@@ -208,6 +217,14 @@ struct AppState {
     subscription_client: Arc<TokioRwLock<reqwest::Client>>,
 }
 
+async fn set_language(
+    State(state): State<AppState>,
+    Json(language): Json<crate::language::Language>,
+) -> Result<StatusCode, ApiError> {
+    crate::language::save(&state.config_path, language).map_err(internal_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn index() -> Html<String> {
     let path = std::env::current_exe().ok().and_then(|exe| {
         exe.parent()
@@ -219,8 +236,16 @@ async fn index() -> Html<String> {
             .unwrap_or_else(|_| EMBEDDED_FRONTEND.to_owned()),
         None => EMBEDDED_FRONTEND.to_owned(),
     };
+    html = html.replacen(
+        "lang=\"zh-CN\"",
+        &format!("lang=\"{}\"", crate::language::current().code()),
+        1,
+    );
     if let Some(pos) = html.find("</head>") {
-        html.insert_str(pos, "    <script src=\"/tauri-bridge.js\"></script>\n");
+        html.insert_str(pos, &format!(
+            "<meta name=\"clash-meow-version\" content=\"{}\"><script src=\"/tauri-bridge.js\"></script>\n",
+            crate::updates::CURRENT
+        ));
     }
     Html(html)
 }
@@ -253,6 +278,7 @@ async fn serve_frontend_file(AxumPath(path): AxumPath<String>) -> axum::response
         .await
         .or_else(|e| match path.as_str() {
             "meow.js" => Ok(include_bytes!("../frontend/meow.js").to_vec()),
+            "i18n.js" => Ok(include_bytes!("../frontend/i18n.js").to_vec()),
             "meow.css" => Ok(include_bytes!("../frontend/meow.css").to_vec()),
             _ => Err(e),
         });

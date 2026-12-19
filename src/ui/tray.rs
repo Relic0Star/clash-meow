@@ -158,6 +158,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     let event = match message {
         WM_TRAY if matches!(lp.0 as u32, WM_LBUTTONUP | WM_LBUTTONDBLCLK) => Some(UserEvent::Show),
         WM_TRAY if lp.0 as u32 == WM_RBUTTONUP => {
+            use crate::language::Language;
+            let (show, quit) = match crate::language::current() {
+                Language::Simplified => (w!("打开 Clash Meow"), w!("退出 Clash Meow")),
+                Language::Traditional => (w!("開啟 Clash Meow"), w!("結束 Clash Meow")),
+                Language::English => (w!("Open Clash Meow"), w!("Quit Clash Meow")),
+                Language::Japanese => (w!("Clash Meow を開く"), w!("Clash Meow を終了")),
+            };
+            let _ = ModifyMenuW(tray.menu, SHOW as u32, MF_BYCOMMAND | MF_STRING, SHOW, show);
+            let _ = ModifyMenuW(tray.menu, QUIT as u32, MF_BYCOMMAND | MF_STRING, QUIT, quit);
             let mut point = POINT::default();
             let _ = GetCursorPos(&mut point);
             let _ = SetForegroundWindow(hwnd);

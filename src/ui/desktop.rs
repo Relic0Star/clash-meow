@@ -937,7 +937,7 @@ impl eframe::App for DesktopApp {
                 ui.add_space(8.0);
                 Self::nav(ui, &mut self.page, "设置", Page::Settings, "⚙");
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.colored_label(MUTED, "管理器 0.1.0");
+                    ui.colored_label(MUTED, concat!("管理器 ", env!("CARGO_PKG_VERSION")));
                     ui.colored_label(MUTED, "Clash Meow");
                 });
             });

@@ -2,7 +2,8 @@
 const http=require('node:http'),fs=require('node:fs'),path=require('node:path'),net=require('node:net');
 const {spawn,execFile}=require('node:child_process'),{once}=require('node:events');
 const assert=require('node:assert/strict'),sleep=require('node:timers/promises').setTimeout;
-const origin='http://127.0.0.1:9090',dir=path.resolve(process.argv[2]||'clash-meow-windows-x64');
+const managerPort=Number(process.env.MEOW_TEST_PORT||9090);
+const origin='http://127.0.0.1:'+managerPort,dir=path.resolve(process.argv[2]||'clash-meow-windows-x64');
 const api=async(p,method='GET',v)=>{
  const r=await fetch(origin+p,{method,headers:v?{'Content-Type':'application/json'}:{},body:v&&JSON.stringify(v),signal:AbortSignal.timeout(35000)});
  const text=await r.text();if(!r.ok)throw Error(p+' '+r.status+' '+text.slice(0,320));return text?JSON.parse(text):null;
@@ -11,7 +12,7 @@ const listening=async server=>{server.listen(0,'127.0.0.1');await once(server,'l
 const unused=async()=>{const s=net.createServer(),p=await listening(s);await new Promise(r=>s.close(r));return p};
 const route=(mode,whitelist=['CURL.exe'],blacklist=['curl.exe'])=>api('/api/app-routing','PUT',{mode,whitelist,blacklist});
 (async()=>{
- const check=net.createServer();check.listen(9090,'127.0.0.1');await once(check,'listening');await new Promise(r=>check.close(r));
+ const check=net.createServer();check.listen(managerPort,'127.0.0.1');await once(check,'listening');await new Promise(r=>check.close(r));
  const cwd=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'meow-apps-'));
  const direct=http.createServer((req,res)=>res.end('DIRECT')),proxy=http.createServer((req,res)=>res.end('PROXY'));
  proxy.on('connect',(_req,socket)=>{
@@ -21,7 +22,7 @@ const route=(mode,whitelist=['CURL.exe'],blacklist=['curl.exe'])=>api('/api/app-
  const port=await listening(direct), proxyPort=await listening(proxy), mixed=await unused(),controller=await unused();
  const fixture='mixed-port: '+mixed+'\nallow-lan: false\nmode: rule\nexternal-controller: 127.0.0.1:'+controller+'\nproxies:\n  - {name: LocalTest, type: http, server: 127.0.0.1, port: '+proxyPort+'}\nproxy-groups:\n  - {name: Pick, type: select, proxies: [LocalTest, DIRECT]}\nrules: ["MATCH,Pick"]\n';
  const file=path.join(cwd,'config.yaml');fs.writeFileSync(file,fixture);
- const proc=spawn(path.join(dir,'clash-meow.exe'),['--headless','--config',file],{cwd,windowsHide:true});
+ const proc=spawn(path.join(dir,'clash-meow.exe'),['--headless','--api-port',String(managerPort),'--config',file],{cwd,windowsHide:true,env:{...process.env,LOCALAPPDATA:cwd}});
  const url='http://127.0.0.1:'+port+'/';
  const curl=()=>new Promise((yes,no)=>execFile('curl.exe',['--max-time','5','--noproxy','','--proxy','http://127.0.0.1:'+mixed,'-sS',url],{windowsHide:true},(err,out)=>err?no(err):yes(out)));
  const node=()=>new Promise((yes,no)=>http.get({host:'127.0.0.1',port:mixed,path:url,headers:{Host:'127.0.0.1:'+port},agent:false,signal:AbortSignal.timeout(5000)},r=>{
