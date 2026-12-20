@@ -4,7 +4,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Usage {
     pub provider: Option<String>,
@@ -13,6 +13,8 @@ pub struct Usage {
     pub total: Option<u64>,
     pub expire: Option<u64>,
     pub checked: u64,
+    // Distinguish snapshots written in the same second. Older stores default to zero.
+    pub checked_micros: u64,
 }
 
 fn title(value: &str) -> Option<String> {
@@ -74,12 +76,13 @@ impl Usage {
             .or_else(|| filename("filename"))
             .or_else(|| get("profile-web-page-url").and_then(host))
             .or_else(|| host(url));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
         let mut result = Self {
             provider,
-            checked: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
+            checked: now.as_secs(),
+            checked_micros: now.as_micros() as u64,
             ..Default::default()
         };
         for header in headers.get_all("subscription-userinfo") {

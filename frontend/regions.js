@@ -1,7 +1,7 @@
 // The local API wraps this module with the region codes in flags.webp order.
 'use strict';
 const positions=new Map(codes.map((code,i)=>[code,i]));
-const formatters=new Map(),detected=new Map();
+const formatters=new Map(),detected=new Map(),localNames=new Map();
 const pair=/[\u{1F1E6}-\u{1F1FF}]{2}\uFE0F?/gu;
 const labels={
  HK:'香港|港岛|港島|九龙|九龍|港区|港區|Hong Kong|HongKong|HKG',
@@ -36,8 +36,12 @@ const shortNames={
 function country(code,lang=document.documentElement.lang){
  if(!code)return '';
  if(shortNames[lang]?.[code])return shortNames[lang][code];
- if(!formatters.has(lang))formatters.set(lang,new Intl.DisplayNames([lang],{type:'region',style:'short'}));
- return formatters.get(lang).of(code)||code;
+ const key=lang+code;
+ if(!localNames.has(key)){
+  if(!formatters.has(lang))formatters.set(lang,new Intl.DisplayNames([lang],{type:'region',style:'short'}));
+  localNames.set(key,formatters.get(lang).of(code)||code);
+ }
+ return localNames.get(key);
 }
 const normalize=s=>s.normalize('NFKC').toUpperCase().replace(/[\s._-]+/g,' ').trim();
 let placePattern,places;
@@ -66,8 +70,13 @@ function byName(name){
  for(const [part] of text.matchAll(placePattern))result=places.get(part);
  if(result)return result;
  // Match JP01 / 02-HK but never letters inside words or transport labels.
- for(const [token] of text.matchAll(/(?<![A-Z])[A-Z]{2}(?![A-Z])/g)){
-  if(positions.has(token)&&!['SS','WS','AI','IP','CF','TO','BY','DO','SO','UP','AS','AD','TV','IO'].includes(token))result=token;
+ for(const match of text.matchAll(/(?<![A-Z])[A-Z]{2}(?![A-Z])/g)){
+  const token=match[0];
+  if(!positions.has(token)||['SS','WS','AI','IP','CF','TO','BY','DO','SO','UP','AS','AD','TV','IO'].includes(token))continue;
+  // Common English words are weak hints. Keep explicit codes and numbered labels.
+  if(['IN','IS','IT','AT','MY','ME','NO','BE','AM','US'].includes(token)&&text!==token&&
+    !/^[0-9 ]+$/.test(text.slice(match.index+2))&&!name.normalize('NFKC').includes(token))continue;
+  result=token;
  }
  return result;
 }
@@ -90,10 +99,15 @@ function describe(name,hint){
  const clean=name.match(pair)?name.replace(pair,'').trim().replace(/^[|·•丨｜—–:：\s-]+|[|·•丨｜—–:：\s-]+$/g,''):name;
  return {name:clean||label,code,label,badge};
 }
+let lastNeedle='',needleCode='';
 function matches(name,hint,needle){
  if(!needle||name.toLowerCase().includes(needle))return true;
  const code=identify(name,hint);
- if(code&&!places)buildPlaces();
- return !!code&&(code.toLowerCase()===needle||places?.get(normalize(needle))===code||country(code).toLowerCase().includes(needle)||country(code,'en').toLowerCase().includes(needle));
+ if(!code)return false;
+ if(needle!==lastNeedle){
+  if(!places)buildPlaces();
+  lastNeedle=needle;needleCode=places.get(normalize(needle));
+ }
+ return code.toLowerCase()===needle||needleCode===code||country(code).toLowerCase().includes(needle)||country(code,'en').toLowerCase().includes(needle);
 }
 window.MeowRegions={describe,identify,matches};

@@ -11,12 +11,14 @@ async function unused(){const s=net.createServer(),p=await listen(s);await new P
  const mixed=await unused(),ctl=await unused(),manager=await unused(),origin='http://127.0.0.1:'+manager;
  const conf='mode: Rule\nmixed-port: '+mixed+'\nexternal-controller: 127.0.0.1:'+ctl+'\nallow-lan: false\ndns:\n  enable: false\n  default-nameserver: [1.1.1.1]\n  fallback-filter: {geoip: false}\nproxies:\n  - {name: Test, type: http, server: 127.0.0.1, port: 1}\nproxy-groups:\n  - {name: Pick, type: select, proxies: [DIRECT, Test], hidden: true}\nrules: ["MATCH,DIRECT"]\n';
  const invalid=conf.replace('MATCH,DIRECT','INVALID-RULE-TYPE,example.test,DIRECT');
- let remote=conf,agent='',owned=false;
+ let remote=conf,agent='',owned=false,blockNext=null;
  let usage='upload=0; download=1073741824; total=4294967296; expire=1950000000';
  const source=http.createServer((req,res)=>{
   agent=req.headers['user-agent'];
   res.setHeader('Content-Disposition',"attachment; filename*=UTF-8''Example%20Network.yaml");
   if(usage)res.setHeader('Subscription-Userinfo',usage);
+  if(remote.startsWith('<html>'))res.setHeader('Content-Type','text/html; charset=utf-8');
+  if(blockNext){const hold=blockNext;blockNext=null;hold(res,remote);return}
   res.end(remote)
  });
  const url='http://127.0.0.1:'+await listen(source)+'/profile';
@@ -58,12 +60,33 @@ async function unused(){const s=net.createServer(),p=await listen(s);await new P
   await assert.rejects(patch({'mixed-port':busyPort}),/恢复|占用/);
   await check(first);assert.equal(fs.readFileSync(file,'utf8'),base);
   console.log('PASS occupied listener recovery');
+  const large=conf+'#'+'x'.repeat(2200000)+'\n';
+  const largeResult=await api('/api/profiles','POST',{name:'Large inline',content:large}).catch(e=>e.message.slice(0,3));
+  if(!process.argv.includes('--baseline'))assert(largeResult.id,'inline import: '+largeResult);
+  console.log('2.2 MB inline YAML',largeResult.id?'accepted':largeResult);
+  if(largeResult.id){
+   await api('/api/profiles/save','POST',{uid:largeResult.id.id,file_data:large+'# edit\n'});
+   assert.equal((await content(largeResult.id.id)).length,large.length+7);
+   await api('/api/profiles/'+largeResult.id.id,'DELETE');
+  }
+  remote=Buffer.from(conf+'# encoded\n').toString('base64url').match(/.{1,50}/g).join('\r\n');
+  const encoded=await api('/api/profiles','POST',{name:'Encoded',url}).catch(e=>e.message.slice(0,3));
+  if(!process.argv.includes('--baseline'))assert(encoded.id,'wrapped Base64 import: '+encoded);
+  console.log('Wrapped Base64 subscription',encoded.id?'accepted':encoded);
+  if(encoded.id){assert.equal(await content(encoded.id.id),conf+'# encoded\n');await api('/api/profiles/'+encoded.id.id,'DELETE')}
+  remote=conf;
   const second=(await api('/api/profiles','POST',{name:'Remote',url,option:{user_agent:'MeowConfigTest'}})).id.id;
   await api('/api/profiles/'+second+'/activate','POST');await check(second);
   const account=async()=>(await profiles()).items.find(p=>p.uid===second).usage;
   const initial=await account();
   assert.equal(initial.provider,'Example Network');assert.equal(initial.upload,0);assert.equal(initial.download,1073741824);
   assert.equal(initial.total,4294967296);assert.equal(initial.expire,1950000000);
+  if(!process.argv.includes('--baseline')){
+   remote='<html>Sign in</html>';usage='';
+   await assert.rejects(api('/api/profiles/'+second+'/usage','POST',null),/502/);
+   assert.deepEqual(await account(),initial);remote=conf;
+   console.log('PASS HTML response preserves saved account usage');
+  }
   usage='upload=64;download=1;total=0;expire=0';
   const unchanged=await api('/api/profiles/'+second+'/update','POST',{});
   assert.equal(unchanged.reloaded,false);assert.equal((await account()).total,0);
@@ -86,7 +109,23 @@ async function unused(){const s=net.createServer(),p=await listen(s);await new P
   await api('/api/profiles/'+second,'PATCH',{name:'Renamed',option:{user_agent:'Changed'}});
   assert.equal((await api('/api/clash-info')).mode,'global');
   assert.equal((await profiles()).items.find(p=>p.uid===second).name,'Renamed');
+  // Complete an older usage query after a manual update within the same second.
+  const waitForResponse=()=>new Promise(resolve=>{blockNext=(res,body)=>resolve(()=>res.end(body))});
+  const pending=waitForResponse();
+  usage='upload=77;download=0;total=2345';
+  const stale=api('/api/profiles/'+second+'/usage','POST',null);
+  const finish=await pending;
+  usage='upload=321;download=0;total=2345';
+  await api('/api/profiles/'+second+'/update','POST',{});
+  finish();await stale;
+  const last=(await account()).upload;
+  console.log('Manual usage preserved after slower background request:',last===321);
+  if(!process.argv.includes('--baseline'))assert.equal(last,321);
+  const waiting=waitForResponse();
+  const old=api('/api/profiles/'+second+'/usage','POST',null);
+  const unblock=await waiting;
   await api('/api/profiles/'+second,'PATCH',{url:''});
+  unblock();await assert.rejects(old,/409/);
   const local=(await profiles()).items.find(p=>p.uid===second);
   assert.equal(local.type,'local');assert(!local.url);assert.equal(local.usage,null);
   console.log('PASS failed and successful remote refresh, saved network options, metadata isolation and URL removal');

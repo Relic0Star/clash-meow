@@ -138,10 +138,13 @@ impl ProfileStore {
     }
 
     pub fn create(&self, name: &str, yaml: &str) -> Result<ProfileInfo, String> {
-        self.create_with_source(name, yaml, None, None, None)
+        let config: Config = serde_yaml::from_str(yaml).map_err(|e| format!("YAML 无效：{e}"))?;
+        validate_config(&config)?;
+        self.create_validated(name, yaml, None, None, None)
     }
 
-    pub fn create_with_source(
+    // The caller has already validated this exact YAML before taking the write lock.
+    pub fn create_validated(
         &self,
         name: &str,
         yaml: &str,
@@ -149,8 +152,6 @@ impl ProfileStore {
         option: Option<serde_json::Value>,
         usage: Option<crate::subscription::Usage>,
     ) -> Result<ProfileInfo, String> {
-        let config: Config = serde_yaml::from_str(yaml).map_err(|e| format!("YAML 无效：{e}"))?;
-        validate_config(&config)?;
         let mut index = self.read_index()?;
         let clean_name = name.trim();
         if clean_name.is_empty() {
@@ -259,21 +260,18 @@ impl ProfileStore {
         &self,
         profile: &ProfileInfo,
         yaml: &str,
+        old: &[u8],
         usage: crate::subscription::Usage,
     ) -> Result<(), String> {
+        // The caller compared the previous source while holding config_change.
         let file = self.root.join("profiles").join(&profile.file);
-        let old = fs::read(&file).map_err(|e| e.to_string())?;
-        if old != yaml.as_bytes() {
-            Self::write_atomic(&file, yaml.as_bytes())?;
-        }
+        Self::write_atomic(&file, yaml.as_bytes())?;
         if let Err(error) = self.save_usage(
             &profile.id,
             profile.url.as_deref().unwrap_or_default(),
             usage,
         ) {
-            if old != yaml.as_bytes() {
-                Self::write_atomic(&file, &old)?;
-            }
+            Self::write_atomic(&file, old)?;
             return Err(error);
         }
         Ok(())

@@ -181,4 +181,13 @@ aside{min-height:0;overflow-y:auto}
 .flag:has(.countryFlag),.selected .flag:has(.countryFlag){background:transparent;border-radius:0}
 .pick>div{overflow:hidden}
 .pick small.ellipsis{display:block}
+.node:not(.selected) .picked{display:none}
 .chainSummary .countryFlag,.chainLive .countryFlag,.filter .countryFlag{margin-right:4px}
+
+#acceleratorCard{grid-column:1/-1;gap:16px;transition:border-color .2s,background .2s}
+#acceleratorCard .tools{min-width:0}
+#acceleratorCard .tile{flex:none}
+#acceleratorCard.yielding{border-color:#e9c68e;background:#fffaf1}
+#acceleratorCard.yielding .tile{color:#996024;background:#faebce}
+#acceleratorMode{flex:none;max-width:42%;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:#fff}
+@media(max-width:550px){#acceleratorCard{align-items:stretch;flex-direction:column}#acceleratorMode{max-width:100%}}

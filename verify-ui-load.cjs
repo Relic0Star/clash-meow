@@ -1,0 +1,141 @@
+// Edge + packaged manager. Uses isolated ports and never enables TUN or the system proxy.
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+const net=require('node:net'),{once}=require('node:events'),{spawn}=require('node:child_process');
+const {chromium}=require('playwright'),sleep=require('node:timers/promises').setTimeout;
+async function free(){
+ const server=net.createServer().listen(0,'127.0.0.1');await once(server,'listening');
+ const port=server.address().port;await new Promise(r=>server.close(r));return port;
+}
+(async()=>{
+ const dir=path.resolve(process.argv[2]||'clash-meow-windows-x64');
+ const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'meow-load-'));
+ const mixed=await free(),controller=await free(),manager=await free(),origin='http://127.0.0.1:'+manager;
+ const fixture={'mixed-port':mixed,'external-controller':'127.0.0.1:'+controller,mode:'rule','allow-lan':false,proxies:[],
+  'proxy-groups':[],rules:['MATCH,DIRECT']};
+ const file=path.join(cwd,'config.yaml');fs.writeFileSync(file,JSON.stringify(fixture));
+ const child=spawn(path.join(dir,'clash-meow.exe'),['--headless','--api-port',String(manager),'--config',file],{cwd,windowsHide:true,stdio:'ignore',env:{...process.env,LOCALAPPDATA:cwd}});
+ const api=async(route,method='GET')=>{const r=await fetch(origin+'/api/'+route,{method,signal:AbortSignal.timeout(10000)});assert(r.ok);return r.json()};
+ const baseline=process.argv.includes('--baseline');
+ const names=Array.from({length:3000},(_,i)=>['Tokyo','Singapore','HK','Los Angeles','Frankfurt','London'][i%6]+' '+i);
+ const proxies=Object.fromEntries(names.map(name=>[name,{name,type:'Vless',history:[]}]));
+ proxies.Pick={name:'Pick',type:'Selector',all:names,now:names.at(-1)};
+ let owned=false,browser;
+ try{
+  for(let i=0;i<90;i++){try{if((await api('clash-info')).mixed_port===mixed){owned=true;break}}catch{}await sleep(100)}
+  assert(owned);
+  browser=await chromium.launch({channel:'msedge',headless:true});
+  const p=await browser.newPage({viewport:{width:1080,height:740},reducedMotion:'reduce'}),errors=[];
+  p.on('pageerror',e=>errors.push(e.message));p.setDefaultTimeout(12000);
+  await p.route('**/api/updates/check',r=>r.fulfill({json:{available:false,current:'0.1.5',latest:'0.1.5'}}));
+  await p.route('**/api/core/proxies',r=>r.fulfill({json:{proxies}}));
+  await p.route('**/api/core/groups/Pick/select',r=>{
+   const {name,unfix}=r.request().postDataJSON();
+   proxies.Pick.now=unfix?names[2499]:name;proxies.Pick.fixed=unfix?null:name;
+   return r.fulfill({status:204})
+  });
+  await p.route('**/api/core/groups/Pick/selection',r=>r.fulfill({json:{now:proxies.Pick.now,fixed:proxies.Pick.fixed}}));
+  const idle=()=>p.waitForSelector('body:not(.pending):not(.switching)',{state:'attached'});
+  const go=async a=>{await p.locator('[data-action="'+a+'"]:visible').first().click();await idle()};
+  await p.goto(origin);await idle();await p.waitForSelector('.node.selected');
+  const stats=await p.evaluate(async()=>{
+   const start=performance.now();
+   document.querySelector('nav [data-action=nodes]').click();
+   while(!document.querySelector('#search')||document.body.classList.contains('pending'))await new Promise(r=>setTimeout(r,5));
+   const initial=document.querySelectorAll('.pick').length;
+   const read=()=>{void document.body.offsetHeight;return performance.now()};
+   const ready=read();
+   const filter=value=>{const s=document.querySelector('#search');s.value=value;s.dispatchEvent(new Event('input',{bubbles:true}))};
+   const times=[];
+   for(const q of ['日','日本','日本 ','','JP','']){const t=performance.now();filter(q);times.push(Math.round(read()-t))}
+   return {initial,open:Math.round(ready-start),filters:times};
+  });
+  console.log('3000-node group, visible cards and elapsed ms',stats);
+  if(!baseline){
+   assert(stats.initial<=201);assert.equal(await p.locator('[data-action=more]').count(),1);
+   await go('more');assert.equal(await p.locator('.pick').count(),400);
+  }
+  await p.fill('#search','日本');assert((await p.locator('.pick').count())>0);
+  await p.fill('#search','Tokyo 2994');assert.equal(await p.locator('.pick').count(),1);
+  await go('pick');assert.equal(proxies.Pick.now,'Tokyo 2994');
+  assert.equal(await p.inputValue('#search'),'Tokyo 2994');
+  assert.equal(await p.locator('.node.selected .pick').count(),1);
+  await p.fill('#search','');
+  if(!baseline){
+   assert.equal(await p.locator('.node.selected .pick').count(),1);
+   await go('auto');assert.equal(await p.locator('[data-action=auto]').count(),0);
+   assert.equal(await p.locator('.node.selected .pick').getAttribute('data-value'),names[2499]);
+   const calls=await p.evaluate(async()=>{
+    const original=window.fetch;let calls=0;
+    window.fetch=(u,...a)=>String(u).includes('/delay?')?(calls++,Promise.resolve(Response.json({delay:36}))):original(u,...a);
+    document.querySelector('#actions [data-action=batch]').click();
+    const deadline=performance.now()+12000;
+    while(calls<3000&&performance.now()<deadline)await new Promise(r=>setTimeout(r,10));
+    window.fetch=original;return calls;
+   });
+   assert.equal(calls,3000);
+   await p.fill('#search','Frankfurt 2998');assert.equal(await p.innerText('.delay'),'36 ms');
+   console.log('PASS paging, preserved selection, all 3000 delay results including unrendered nodes');
+  }
+  await go('profiles');await go('import');
+  let release,started;const gate=new Promise(r=>release=r),inFlight=new Promise(r=>started=r);
+  await p.route('**/api/profiles',async r=>{
+   if(r.request().method()==='GET')return r.continue();
+   started();await gate;await r.fulfill({json:{status:'success'}});
+  });
+  await p.fill('#content input[name=url]','https://example.test/test');
+  await p.locator('#confirm').click();await inFlight;
+  const blocked=await p.locator('body').evaluate(el=>el.classList.contains('pending'));
+  try{
+   console.log('Sidebar blocked during slow import:',blocked);
+   if(!baseline){assert(!blocked);await p.locator('nav [data-action=logs]').click({timeout:1500});await p.waitForSelector('nav [data-action=logs].active',{timeout:1500})}
+  }finally{release()}
+  await idle();
+  if(!baseline){
+   await go('apps');await p.locator('[data-action=appMode][data-value=blacklist]').click();await idle();
+   let finish,ready,requests=0;
+   const held=new Promise(r=>finish=r),saving=new Promise(r=>ready=r);
+   await p.route('**/api/app-routing',async r=>{
+    if(r.request().method()!=='PUT')return r.continue();
+    requests++;ready();await held;await r.continue();
+   });
+   await p.locator('[data-action=saveApps]').click();await saving;
+   try{
+    await p.locator('[data-action=saveApps]').click({timeout:1500});
+    await p.locator('nav [data-action=logs]').click({timeout:1500});
+    await p.waitForSelector('nav [data-action=logs].active',{timeout:1500});assert.equal(requests,1);
+   }finally{finish()}
+   await idle();await go('apps');
+   assert.equal(await p.locator('[data-action=appMode][aria-pressed=true]').getAttribute('data-value'),'blacklist');
+   assert(await p.isDisabled('[data-action=saveApps]'));
+   await go('nodes');
+   await p.evaluate(()=>{
+    const original=window.fetch;window.aborted=0;window.probes=0;
+    window.fetch=(url,opts)=>{
+     if(!String(url).includes('/delay?'))return original(url,opts);
+     window.probes++;
+     if(window.probes>4)return Promise.resolve(Response.json({delay:17}));
+     return new Promise((resolve,reject)=>opts.signal.addEventListener('abort',()=>{window.aborted++;reject(opts.signal.reason)},{once:true}));
+    };
+   });
+   await go('batch');await p.waitForFunction(()=>window.probes===4);
+   await go('settings');await go('restart');
+   await p.waitForFunction(()=>window.aborted===4);await go('nodes');
+   await p.locator('.delay').first().click();
+   await p.waitForFunction(()=>document.querySelector('.delay')?.textContent==='17 ms'&&window.probes===5);
+   console.log('PASS navigation during routing save, duplicate suppression and cancellation of old batch on restart');
+  }
+  await go('settings');
+  await api('core/stop','POST');
+  await go('nodes');
+  const stopped=await p.locator('#list .empty').isVisible();
+  console.log('Stopped core renders empty state:',stopped);
+  if(!baseline){assert(stopped);assert.deepEqual(errors,[])}
+ }finally{
+  await browser?.close();
+  if(owned)await api('core/stop','POST').catch(()=>{});
+  if(child.exitCode===null){const end=once(child,'exit');child.kill();await end}
+  assert.equal(path.dirname(cwd),path.resolve(os.tmpdir()));assert.match(path.basename(cwd),/^meow-load-[a-z0-9]+$/i);
+  fs.rmSync(cwd,{recursive:true,force:true,maxRetries:3});
+ }
+})().catch(e=>{console.error(e);process.exitCode=1});

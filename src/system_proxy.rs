@@ -8,6 +8,33 @@ pub struct SystemProxyStatus {
     pub pac: bool,
 }
 
+impl SystemProxyStatus {
+    #[cfg(any(windows, test))]
+    fn may_restore(&self) -> bool {
+        self.managed || (!self.enabled && !self.pac)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_restore_respects_other_proxies_and_pac() {
+    let mut status = SystemProxyStatus {
+        enabled: false,
+        managed: false,
+        server: None,
+        pac: false,
+    };
+    assert!(status.may_restore());
+    status.pac = true;
+    assert!(!status.may_restore());
+    status.enabled = true;
+    assert!(!status.may_restore());
+    status.pac = false;
+    assert!(!status.may_restore());
+    status.managed = true;
+    assert!(status.may_restore());
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -86,11 +113,15 @@ mod platform {
         }
         Ok(state)
     }
-    pub fn enable(port: u16) -> io::Result<SystemProxyStatus> {
+    pub fn enable(port: u16, take_over: bool) -> io::Result<SystemProxyStatus> {
         let key = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
         let mut lease = SESSION.lock().unwrap();
         let state = read(&key, &lease)?;
+        // Background restores must never take the proxy back from another app.
+        if !take_over && !state.may_restore() {
+            return Ok(state);
+        }
         let server = format!("127.0.0.1:{port}");
         if state.managed && state.server.as_ref() == Some(&server) {
             return Ok(state);
@@ -151,7 +182,7 @@ pub fn status() -> std::io::Result<SystemProxyStatus> {
     })
 }
 #[cfg(not(windows))]
-pub fn enable(_: u16) -> std::io::Result<SystemProxyStatus> {
+pub fn enable(_: u16, _: bool) -> std::io::Result<SystemProxyStatus> {
     Err(std::io::Error::other("仅支持 Windows 系统代理"))
 }
 #[cfg(not(windows))]

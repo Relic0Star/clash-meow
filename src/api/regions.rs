@@ -56,7 +56,9 @@ impl Hints {
                 if let Some(token) = code(prefix.trim_end_matches(|c: char| c.is_ascii_digit())) {
                     if !matches!(
                         token.as_str(),
-                        "NS" | "IP"
+                        "NS" | "SS"
+                            | "WS"
+                            | "IP"
                             | "GO"
                             | "TO"
                             | "IN"
@@ -148,13 +150,17 @@ mod tests {
 - {name: four, type: http, server: example.jp}
 - {name: five, type: http, server: 203.0.113.3}
 - {name: six, type: http, server: '2001:db8::1'}
+- {name: seven, type: http, server: 'ss01.example.test'}
+- {name: eight, type: http, server: 'ws-04.example.test'}
+- {name: nine, type: http, server: 'ws-04.example.test', country: SS}
 "#,
         )
         .unwrap();
         let hints = Hints::collect(&nodes);
         assert_eq!(hints.addresses.len(), 2);
         let result = hints.resolve(PathBuf::new(), Default::default()).await;
-        assert_eq!(result.len(), 2);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result["nine"], "SS");
         assert_eq!(result["one"], "JP");
         assert_eq!(result["two"], "SG");
     }

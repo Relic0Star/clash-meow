@@ -143,8 +143,28 @@ async function freePort(){
   await go('release');await p.locator('#confirm').click();await wait();
   assert.equal(installs,1);assert.equal(opens,1);
   phase='idle';mode='new';
+  await go('home');
+  const priority=async (value,confirm=true)=>{
+   await p.selectOption('#acceleratorMode',value);
+   if(value!=='off'){
+    await p.waitForSelector('#modal[open]');
+    if(!confirm){await go('cancel');return}
+    await p.locator('#confirm').click();
+   }
+   await p.waitForFunction(v=>document.querySelector('#acceleratorMode')?.value===v&&!document.body.matches('.pending,.switching'),value);
+  };
+  await priority('always',false);assert.equal(await p.inputValue('#acceleratorMode'),'off');
+  await priority('always');
+  assert(await p.isDisabled('#tunSwitch'));assert(await p.isDisabled('[data-action=proxy]'));
+  assert.match(await p.innerText('#acceleratorHint'),/本地代理端口/);await screenshot('priority');
   await lang('ja');await p.goto('about:blank');await stop();await start();
-  await p.goto(origin);await wait();await go('settings');
+  await p.goto(origin);await wait();
+  assert.equal(await p.inputValue('#acceleratorMode'),'always');
+  assert(await p.isDisabled('#tunSwitch'));
+  await priority('off');assert(!await p.isDisabled('#tunSwitch'));
+  assert(!await p.isDisabled('[data-action=proxy]'));
+  console.log('PASS accelerator priority confirmation, cancellation, restart persistence and release');
+  await go('settings');
   assert.equal(await p.getAttribute('html','lang'),'ja');assert.equal(await p.innerText('#heading'),'設定');
   assert.ok((await p.innerText('.preferences')).includes('更新を確認'));
   assert.deepEqual(errors,[]);console.log('PASS repository, in-app download, verification, retry, restart confirmation, automatic and manual checks, offline, navigation, update notice, language picker, four locales, restart persistence');

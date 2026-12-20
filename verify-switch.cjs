@@ -13,7 +13,7 @@ async function free(){
  const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'meow-switch-')),file=path.join(cwd,'config.yaml');
  const nodes=Array.from({length:180},(_,i)=>'  - {name: N'+i+', type: http, server: 127.0.0.1, port: 1}');
  const rules=Array.from({length:3000},(_,i)=>'  - DOMAIN,domain'+i+'.invalid,REJECT');
- const fixture='mixed-port: '+mixed+'\nexternal-controller: 127.0.0.1:'+ctl+'\nsecret: local-fixture\nallow-lan: false\nmode: rule\ntun: {enable: false}\nproxies:\n'+nodes.join('\n')+'\nproxy-groups:\n  - {name: Pick, type: select, proxies: [N1, N2]}\nrules:\n'+rules.join('\n')+'\n  - MATCH,REJECT\n';
+ const fixture='mixed-port: '+mixed+'\nexternal-controller: 127.0.0.1:'+ctl+'\nsecret: local-fixture\nallow-lan: false\nmode: rule\ntun: {enable: false}\nproxies:\n'+nodes.join('\n')+'\nproxy-groups:\n  - {name: Pick, type: select, proxies: [N1, N2]}\nrules:\n'+rules.join('\n')+'\n  - MATCH,DIRECT\n';
  fs.writeFileSync(file,fixture,{flag:'wx'});
  const child=spawn(path.join(dir,'clash-meow.exe'),['--headless','--api-port',String(manager),'--config',file],{cwd,stdio:'ignore',windowsHide:true,env:{...process.env,LOCALAPPDATA:cwd}});
  const pid=()=>Number(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command','(Get-CimInstance Win32_Process -Filter "Name=\'meow.exe\' AND ParentProcessId='+child.pid+'").ProcessId'],{windowsHide:true,encoding:'utf8'}).trim());
@@ -28,7 +28,7 @@ async function free(){
   const first=(await api('/api/profiles')).current;
   const second=(await api('/api/profiles','POST',{name:'Other',content:fixture.replace('name: Pick','name: Other')})).id.id;
   const before=pid();assert(before>0);
-  const times={profile:[],chain:[]};
+  const times={profile:[],chain:[],mode:[],routing:[]};
   async function sample(key,fn){
    const start=performance.now();await fn();times[key].push(+(performance.now()-start).toFixed(1));
   }
@@ -58,7 +58,39 @@ async function free(){
    assert.equal((await api('/api/core/rules')).rules.length,hops?3:3001);
   }
   const afterChains=pid();
-  const same=before===afterProfiles&&before===afterChains;
+  const baseline=process.argv.includes('--baseline');
+  const live=async()=>{const r=await fetch('http://127.0.0.1:'+ctl+'/configs',{headers:{authorization:'Bearer local-fixture'}});assert(r.ok);return r.json()};
+  await api('/api/core/groups/Pick/select','PUT',{name:'N2'});
+  const sockets=new Set(),echo=net.createServer(s=>{sockets.add(s);s.on('error',()=>{});s.pipe(s)});
+  echo.listen(0,'127.0.0.1');await once(echo,'listening');
+  const tunnel=net.connect(mixed,'127.0.0.1');tunnel.on('error',()=>{});
+  try{
+   await once(tunnel,'connect');
+   const target='127.0.0.1:'+echo.address().port;
+   tunnel.write('CONNECT '+target+' HTTP/1.1\r\nHost: '+target+'\r\n\r\n');
+   assert.match((await once(tunnel,'data',{signal:AbortSignal.timeout(4000)}))[0].toString(),/200/);
+   for(const mode of ['direct','global','direct','rule']){
+    await sample('mode',()=>api('/api/ui/settings','PATCH',{mode}));
+    assert.equal((await live()).mode.toLowerCase(),mode);
+    assert.equal((await api('/api/clash-info')).mode,mode);
+    assert.match(fs.readFileSync(file,'utf8'),new RegExp('^mode: '+mode+'$','m'));
+    if(!baseline){
+     assert(!tunnel.destroyed,'mode switch closed established TCP');
+     tunnel.write('ping');
+     assert.equal((await once(tunnel,'data',{signal:AbortSignal.timeout(3000)}))[0].toString(),'ping');
+     assert.equal((await api('/api/core/proxies')).proxies.Pick.now,'N2');
+    }
+   }
+   console.log('Established TCP after mode changes:',!tunnel.destroyed);
+  }finally{tunnel.destroy();for(const s of sockets)s.destroy();echo.close()}
+  const afterModes=pid();
+  for(const mode of ['whitelist','blacklist','whitelist','off']){
+   const routing={mode,whitelist:['node.exe'],blacklist:['curl.exe']};
+   await sample('routing',()=>api('/api/app-routing','PUT',routing));
+   assert.deepEqual(await api('/api/app-routing'),routing);
+   assert.equal((await api('/api/core/rules')).rules.length,mode==='off'?3001:3002);
+  }
+  const same=before===afterProfiles&&before===afterChains&&before===afterModes&&before===pid();
   console.log('180 nodes, 3000 domain rules, API elapsed ms',times,'same core PID:',same);
   if(!process.argv.includes('--baseline'))assert(same,'compatible switches restarted the core');
   assert.equal((await api('/api/core/tun')).enable,false);

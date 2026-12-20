@@ -187,7 +187,16 @@ async function freePort(){
    assert.equal((await patch({proxies:[]})).status,422);
    assert.equal((await patch({tun:{enable:true}})).status,422);
    assert.equal((await patch({mode:'invalid'})).status,400);
+   await p.evaluate(()=>{window.beforePick=document.querySelector('.node');performance.clearResourceTimings()});
    await p.locator('.pick').last().click();await wait();
+   const selected=await p.evaluate(()=>({
+    retained:window.beforePick===document.querySelector('.node'),
+    reads:performance.getEntriesByType('resource').filter(e=>e.name.includes('/api/core/')).map(e=>[new URL(e.name).pathname,e.decodedBodySize]),
+   }));
+   console.log('Node selection',selected);
+   assert(selected.retained);assert.equal(await p.locator('.node.selected .pick').getAttribute('data-value'),names.at(-1));
+   assert(!selected.reads.some(([path])=>path==='/api/core/proxies'));
+   assert(selected.reads.some(([path,size])=>path.endsWith('/selection')&&size>0&&size<100));
    await go('home');
    assert.equal(await p.locator('#list .node').count(),6);
    assert.equal(await p.locator('#list .pick').first().getAttribute('data-value'),names.at(-1));

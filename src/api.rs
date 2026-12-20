@@ -1,3 +1,4 @@
+mod accelerator;
 mod live_reload;
 mod regions;
 use crate::core::meow_core::{MeowCore, Status};
@@ -17,11 +18,14 @@ use serde::Deserialize;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 
+// Large local profiles can exceed Axum's 2 MiB default after JSON escaping.
+const PROFILE_BODY_LIMIT: usize = 32 * 1024 * 1024;
 const EMBEDDED_FRONTEND: &str = include_str!("../frontend/index.html");
 const EMBEDDED_TAURI_BRIDGE: &str = include_str!("../frontend/tauri-bridge.js");
 
 #[derive(Clone)]
 pub struct ApiServer {
+    accelerator: Arc<accelerator::Guard>,
     regions: Arc<std::sync::Mutex<regions::Cache>>,
     tun: Arc<crate::tun_state::TunState>,
     config_change: Arc<tokio::sync::Mutex<()>>,
@@ -55,6 +59,7 @@ impl ApiServer {
             let _ = profiles.create("默认配置", initial_yaml);
         }
         Self {
+            accelerator: Arc::new(accelerator::Guard::load(&config_path)),
             regions: Default::default(),
             tun: Arc::new(crate::tun_state::TunState::load(&config_path)),
             config_change: Arc::new(tokio::sync::Mutex::new(())),
@@ -69,6 +74,7 @@ impl ApiServer {
 
     fn app_state(&self) -> AppState {
         AppState {
+            accelerator: self.accelerator.clone(),
             regions: self.regions.clone(),
             tun: Arc::clone(&self.tun),
             config_change: Arc::clone(&self.config_change),
@@ -82,7 +88,7 @@ impl ApiServer {
     #[cfg(windows)]
     pub async fn warm_saved_adapter(&self) {
         // Previously enabled desktop instances can overlap driver setup with WebView startup.
-        if !elevated() || !self.tun.previously_used() {
+        if !elevated() || !self.tun.previously_used() || self.accelerator.snapshot().active {
             return;
         }
         let config = self.config.read().await;
@@ -204,14 +210,20 @@ impl ApiServer {
             .route("/api/runtime/config", get(get_config))
             .route("/v1/proxies", get(list_proxies))
             .route("/v1/rules", get(list_rules))
-            .route("/api/profiles", get(list_profiles).post(import_profile))
+            .route(
+                "/api/profiles",
+                get(list_profiles)
+                    .post(import_profile)
+                    .layer(axum::extract::DefaultBodyLimit::max(PROFILE_BODY_LIMIT)),
+            )
             .route(
                 "/api/profiles/:id/activate",
                 axum::routing::post(activate_profile),
             )
             .route(
                 "/api/profiles/save",
-                axum::routing::post(save_profile_content),
+                axum::routing::post(save_profile_content)
+                    .layer(axum::extract::DefaultBodyLimit::max(PROFILE_BODY_LIMIT)),
             )
             .route("/api/profiles/:id/content", get(get_profile_content))
             .route(
@@ -249,8 +261,13 @@ impl ApiServer {
             .route("/api/logs", get(get_logs))
             .route("/api/logs/clear", axum::routing::post(clear_logs))
             .route("/api/core/tun", get(tun_status).put(toggle_tun))
+            .route(
+                "/api/core/accelerator",
+                axum::routing::put(accelerator::update),
+            )
             .route("/api/core/proxies", get(core_proxies))
             .route("/api/core/groups", get(core_groups))
+            .route("/api/core/groups/:name/selection", get(group_selection))
             .route("/api/core/connections", get(core_connections))
             .route("/api/core/traffic", get(core_traffic))
             .route("/api/core/rules", get(core_rules))
@@ -267,18 +284,22 @@ impl ApiServer {
             .route(
                 "/api/system-proxy",
                 get(get_system_proxy)
-                    .post(enable_system_proxy)
-                    .delete(disable_system_proxy),
+                    .post(request_system_proxy)
+                    .delete(release_system_proxy),
             )
             .layer(axum::middleware::from_fn(finish_config_writes))
-            .with_state(state);
-        axum::serve(listener, app).await?;
+            .with_state(state.clone());
+        tokio::select! {
+            result = async { axum::serve(listener, app).await } => result?,
+            _ = accelerator::watch_routes(&state) => {}
+        }
         Ok(())
     }
 }
 
 #[derive(Clone)]
 struct AppState {
+    accelerator: Arc<accelerator::Guard>,
     regions: Arc<std::sync::Mutex<regions::Cache>>,
     tun: Arc<crate::tun_state::TunState>,
     config_change: Arc<tokio::sync::Mutex<()>>,
@@ -299,7 +320,12 @@ async fn finish_config_writes(
         && (path.starts_with("/api/profiles/")
             || matches!(
                 path,
-                "/api/ui/settings" | "/v1/config" | "/api/app-routing" | "/api/core/reload"
+                "/api/ui/settings"
+                    | "/v1/config"
+                    | "/api/app-routing"
+                    | "/api/core/reload"
+                    | "/api/core/accelerator"
+                    | "/api/system-proxy"
             ))
     {
         return tokio::spawn(next.run(request))
@@ -414,7 +440,23 @@ async fn get_system_proxy() -> ProxyResult {
         .map_err(internal_error)
 }
 
-async fn enable_system_proxy(State(state): State<AppState>) -> ProxyResult {
+async fn request_system_proxy(State(state): State<AppState>) -> ProxyResult {
+    let _guard = state.config_change.lock().await;
+    accelerator::check_capture(&state).await?;
+    set_system_proxy(&state, true).await
+}
+
+async fn release_system_proxy(State(state): State<AppState>) -> ProxyResult {
+    let _guard = state.config_change.lock().await;
+    state.accelerator.remember_proxy(false);
+    disable_system_proxy().await
+}
+
+async fn restore_idle_proxy(state: &AppState) -> ProxyResult {
+    set_system_proxy(state, false).await
+}
+
+async fn set_system_proxy(state: &AppState, take_over: bool) -> ProxyResult {
     let config = state.config.read().await;
     let port = config
         .mixed_port
@@ -439,7 +481,7 @@ async fn enable_system_proxy(State(state): State<AppState>) -> ProxyResult {
         StatusCode::BAD_GATEWAY,
         format!("本机端口 {port} 未就绪，请检查内核日志和端口占用"),
     ))?;
-    crate::system_proxy::enable(port)
+    crate::system_proxy::enable(port, take_over)
         .map(Json)
         .map_err(internal_error)
 }
@@ -480,8 +522,18 @@ async fn launch_core(state: &AppState, restart: bool) -> Result<Json<serde_json:
     let guard = Arc::clone(&state.config_change).lock_owned().await;
     let cold = state.meow.lock().await.status() != Status::Running;
     let result = launch_core_locked(state, restart).await?;
-    if cold && crate::updates::resume_proxy() {
-        let _ = enable_system_proxy(State(state.clone())).await;
+    if cold {
+        accelerator::before_start(state).await;
+        let restore = crate::updates::resume_proxy();
+        if state.accelerator.snapshot().active {
+            if restore {
+                state.accelerator.remember_proxy(true);
+            }
+            return Ok(result);
+        }
+        if restore {
+            let _ = restore_idle_proxy(state).await;
+        }
     }
     if cold && state.tun.snapshot().saved {
         // Enable after the controller is ready, independently of the first WebView paint.
@@ -582,6 +634,7 @@ async fn stop_core(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let _guard = state.config_change.lock().await;
+    state.accelerator.remember_proxy(false);
     crate::system_proxy::disable().map_err(internal_error)?;
     let _ = suspend_tun(&state).await;
     state
@@ -619,7 +672,8 @@ fn tun_response(state: &AppState, enabled: bool) -> Json<serde_json::Value> {
     let progress = state.tun.snapshot();
     Json(serde_json::json!({
         "enable":enabled,"admin":elevated(),"supported":cfg!(windows),
-        "saved":progress.saved,"pending":progress.pending,"error":progress.error
+        "saved":progress.saved,"pending":progress.pending,"error":progress.error,
+        "accelerator":state.accelerator.snapshot()
     }))
 }
 
@@ -657,6 +711,9 @@ async fn toggle_tun(
         state.config_change.clone().lock_owned().await
     };
     let target = toggle.enable;
+    if target {
+        accelerator::check_capture(&state).await?;
+    }
     let running = state.meow.lock().await.status() == Status::Running;
     let current = running && tun_enabled(&state).await?;
     state.tun.begin(target);
@@ -877,6 +934,10 @@ async fn ui_runtime(
         "core": status, "healthy": healthy, "error": error, "admin": elevated(),
     });
     if query.overview {
+        let priority = state.accelerator.snapshot();
+        if priority != accelerator::Snapshot::default() {
+            result["accelerator"] = serde_json::json!(priority);
+        }
         result["traffic"] = serde_json::json!(overview);
         result["proxy"] = serde_json::json!(crate::system_proxy::status().map_err(internal_error)?);
     }
@@ -1063,7 +1124,21 @@ async fn refresh_usage(
         "此配置未保存订阅链接，无法更新".into(),
     ))?;
     let response = fetch_subscription(&state, &url, profile.option.as_ref()).await?;
-    if !response.status().is_success() {
+    // Providers sometimes redirect expired links to a login page with HTTP
+    // 200. Do not replace a known quota with an empty snapshot from that page.
+    let headers = response.headers();
+    let login_page = !headers.contains_key("subscription-userinfo")
+        && headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|mime| {
+                mime.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("text/html")
+            });
+    if !response.status().is_success() || login_page {
         return Err((StatusCode::BAD_GATEWAY, "无法获取订阅信息".into()));
     }
     let usage = crate::subscription::Usage::from_headers(response.headers(), &url);
@@ -1079,7 +1154,7 @@ async fn refresh_usage(
     // A concurrent full update owns its newer snapshot.
     if let Some(newer) = current
         .usage
-        .filter(|info| Some(info.checked) != profile.usage.as_ref().map(|s| s.checked))
+        .filter(|info| Some(info) != profile.usage.as_ref())
     {
         return Ok(Json(newer));
     }
@@ -1120,14 +1195,6 @@ async fn update_profile(
     let response = fetch_subscription(&state, &url, Some(&options)).await?;
     let usage = crate::subscription::Usage::from_headers(response.headers(), &url);
     let text = parse_subscription_response(response).await?;
-    let config: crate::config::Config = serde_yaml::from_str(&text).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("订阅内容不是有效的 Clash YAML：{error}"),
-        )
-    })?;
-    crate::profile_store::validate_config(&config)
-        .map_err(|error| (StatusCode::BAD_REQUEST, format!("订阅配置无效：{error}")))?;
     let _guard = state.config_change.lock().await;
     let current = state
         .profiles
@@ -1140,9 +1207,10 @@ async fn update_profile(
         return Err((StatusCode::CONFLICT, "订阅来源已更改，请重新更新".into()));
     }
     // Per-request network overrides must not replace the saved subscription options.
-    let unchanged = std::fs::read(state.profiles.root().join("profiles").join(&current.file))
-        .is_ok_and(|saved| saved == text.as_bytes());
-    if unchanged {
+    let saved = tokio::fs::read(state.profiles.root().join("profiles").join(&current.file))
+        .await
+        .map_err(internal_error)?;
+    if saved == text.as_bytes() {
         state
             .profiles
             .save_usage(&id, &url, usage)
@@ -1151,7 +1219,8 @@ async fn update_profile(
             serde_json::json!({"status":"success","id":id,"reloaded":false}),
         ));
     }
-    let save = || state.profiles.save_download(&current, &text, usage);
+    let (text, config) = parse_profile(text).await?;
+    let save = || state.profiles.save_download(&current, &text, &saved, usage);
     if current.active {
         apply_with_commit(&state, config, ConfigSource::Profile, save).await?;
     } else {
@@ -1172,11 +1241,7 @@ async fn save_profile_content(
     State(state): State<AppState>,
     Json(payload): Json<SaveProfileContent>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let file_data = payload.file_data.unwrap_or_default();
-    let config: crate::config::Config = serde_yaml::from_str(&file_data)
-        .map_err(|error| (StatusCode::BAD_REQUEST, format!("配置无效: {error}")))?;
-    crate::profile_store::validate_config(&config)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    let (file_data, config) = parse_profile(payload.file_data.unwrap_or_default()).await?;
     let _guard = state.config_change.lock().await;
     let profiles = state.profiles.list().map_err(internal_error)?;
     let profile = if let Some(id) = payload.uid.or(payload.id) {
@@ -1357,40 +1422,49 @@ async fn parse_subscription_response(
     let text = String::from_utf8_lossy(&bytes)
         .trim_start_matches('\u{feff}')
         .to_owned();
-    let text = if looks_like_yaml(&text) {
-        text
-    } else {
-        let decoded =
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text.trim())
-                .or_else(|_| {
-                    base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE, text.trim())
-                });
-        match decoded {
-            Ok(decoded) => String::from_utf8(decoded).map_err(|_| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "订阅响应不是有效的 UTF-8/YAML 或 Base64 配置".into(),
-                )
-            })?,
-            Err(_) => text,
-        }
+    // An encoded subscription never contains YAML key separators or comments.
+    if text.contains(':') || text.trim_start().starts_with('#') {
+        return Ok(text);
+    }
+    use base64::{
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+        Engine,
     };
-    Ok(text)
+    let encoded: Vec<_> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let url_safe = encoded.iter().any(|b| matches!(*b, b'-' | b'_'));
+    let engine = match (url_safe, encoded.ends_with(b"=")) {
+        (true, true) => URL_SAFE,
+        (true, false) => URL_SAFE_NO_PAD,
+        (false, true) => STANDARD,
+        (false, false) => STANDARD_NO_PAD,
+    };
+    match engine.decode(encoded) {
+        Ok(decoded) => String::from_utf8(decoded).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "订阅响应不是有效的 UTF-8/YAML 或 Base64 配置".into(),
+            )
+        }),
+        Err(_) => Ok(text),
+    }
 }
 
-fn looks_like_yaml(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    [
-        "port:",
-        "socks-port:",
-        "mixed-port:",
-        "proxies:",
-        "proxy-groups:",
-        "rules:",
-        "dns:",
-    ]
-    .iter()
-    .any(|prefix| trimmed.starts_with(prefix))
+// Parsing large YAML on a controller worker can stall other API requests.
+// Move the string into the blocking pool and return it without cloning.
+async fn parse_profile(text: String) -> Result<(String, crate::config::Config), ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let config: crate::config::Config = serde_yaml::from_str(&text).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("订阅内容不是有效的 Clash YAML：{error}"),
+            )
+        })?;
+        crate::profile_store::validate_config(&config)
+            .map_err(|error| (StatusCode::BAD_REQUEST, format!("订阅配置无效：{error}")))?;
+        Ok((text, config))
+    })
+    .await
+    .map_err(internal_error)?
 }
 
 async fn import_profile(
@@ -1417,14 +1491,7 @@ async fn import_profile(
             "需要提供订阅链接或本地配置路径".into(),
         ));
     };
-    let config: crate::config::Config = serde_yaml::from_str(&text).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("订阅内容不是受支持的 Clash YAML：{error}"),
-        )
-    })?;
-    crate::profile_store::validate_config(&config)
-        .map_err(|error| (StatusCode::BAD_REQUEST, format!("订阅配置无效：{error}")))?;
+    let (text, _) = parse_profile(text).await?;
     let name = payload.name.unwrap_or_else(|| "导入配置".into());
     let source_url = payload
         .url
@@ -1433,7 +1500,7 @@ async fn import_profile(
     let _guard = state.config_change.lock().await;
     let id = state
         .profiles
-        .create_with_source(
+        .create_validated(
             &name,
             &text,
             source_url.map(str::to_owned),
@@ -1457,7 +1524,12 @@ async fn activate_profile(
     {
         return Err((StatusCode::CONFLICT, "切换订阅前请先关闭链式代理".into()));
     }
-    let (mut profile, config) = state.profiles.read_profile(&id).map_err(internal_error)?;
+    let profiles = state.profiles.clone();
+    let (mut profile, config) = tokio::task::spawn_blocking(move || profiles.read_profile(&id))
+        .await
+        .map_err(internal_error)?
+        .map_err(internal_error)?;
+    let id = profile.id.clone();
     let was_running = apply_with_commit(&state, config, ConfigSource::Profile, || {
         state.profiles.mark_active(&id)
     })
@@ -1505,6 +1577,14 @@ async fn patch_settings(
     // through the WebView just to change a switch.
     let _guard = state.config_change.lock().await;
     let current = state.config.read().await;
+    let mode_only = patch.mode.is_some()
+        && patch.port.is_none()
+        && patch.socks_port.is_none()
+        && patch.mixed_port.is_none()
+        && patch.unified_delay.is_none()
+        && patch.tcp_concurrent.is_none()
+        && patch.vision_preconnect.is_none()
+        && patch.tun.is_none();
     let unchanged = patch.port.is_none_or(|v| v == current.port)
         && patch.socks_port.is_none_or(|v| v == current.socks_port)
         && patch
@@ -1548,7 +1628,12 @@ async fn patch_settings(
         config.tun.get_or_insert_with(Default::default).stack = Some(tun.stack);
     }
     crate::profile_store::validate_config(&config).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let reloaded = apply_config_locked(&state, config, ConfigSource::Settings).await?;
+    let source = if mode_only {
+        ConfigSource::Mode
+    } else {
+        ConfigSource::Settings
+    };
+    let reloaded = apply_config_locked(&state, config, source).await?;
     Ok(Json(
         serde_json::json!({"status":"success","reloaded":reloaded}),
     ))
@@ -1567,6 +1652,7 @@ async fn update_config(
 
 enum ConfigSource {
     Profile,
+    Mode,
     Settings,
 }
 
@@ -1617,7 +1703,8 @@ async fn apply_with_commit(
             .managed;
     let old_status = state.meow.lock().await.status();
     let restart = old_status != Status::Stopped;
-    if old_status == Status::Running && matches!(source, ConfigSource::Profile) {
+    if old_status == Status::Running && matches!(source, ConfigSource::Profile | ConfigSource::Mode)
+    {
         let compatible = {
             let current = state.config.read().await;
             live_reload::compatible(&current, &config)
@@ -1625,7 +1712,22 @@ async fn apply_with_commit(
         if compatible {
             let chain =
                 crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
-            if let Some(prepared) = live_reload::Prepared::new(state, &config, &chain).await? {
+            let routing =
+                crate::app_routing::Routing::load(&state.config_path).map_err(internal_error)?;
+            // An application filter can turn GLOBAL into a rule overlay. A
+            // plain mode PATCH would bypass it, so reload that document instead.
+            if matches!(source, ConfigSource::Mode)
+                && !chain.enabled
+                && routing.active().is_none()
+                && live_reload::local_controller(&config)
+            {
+                live_reload::apply_mode(state, &config.mode, &yaml).await?;
+                *state.config.write().await = config;
+                return Ok(false);
+            }
+            if let Some(prepared) =
+                live_reload::Prepared::with_routing(state, &config, &chain, routing).await?
+            {
                 let previous_yaml = std::fs::read(&state.config_path).map_err(internal_error)?;
                 prepared
                     .apply(state, &chain, || {
@@ -1653,9 +1755,8 @@ async fn apply_with_commit(
     let resume = suspend_tun(state).await?;
     let mut previous = None;
     let attempt = async {
-        if proxy {
-            let _ = disable_system_proxy().await?;
-        }
+        // Keep the lease until the new listener is ready. Releasing it here
+        // would expose a previous proxy/PAC in the middle of a port change.
         {
             let mut current = state.config.write().await;
             ProfileStore::write_atomic(&state.config_path, yaml.as_bytes())
@@ -1665,7 +1766,7 @@ async fn apply_with_commit(
         if restart {
             start_and_verify(state, true).await?;
             if proxy {
-                let _ = enable_system_proxy(State(state.clone())).await?;
+                let _ = restore_idle_proxy(state).await?;
             }
             if resume {
                 set_tun(state, true).await?;
@@ -1697,7 +1798,7 @@ async fn apply_with_commit(
                 }
             }
             if proxy {
-                let _ = enable_system_proxy(State(state.clone())).await?;
+                let _ = restore_idle_proxy(state).await?;
             }
             if resume && !tun_enabled(state).await? {
                 set_tun(state, true).await?;
@@ -1752,6 +1853,12 @@ async fn get_clash_info(
         "secret": config.secret,
     });
     if options.regions {
+        // The node picker only needs display data. Keep the legacy controller
+        // fields on the unqualified endpoint for existing bridge callers.
+        if let Some(fields) = info.as_object_mut() {
+            fields.remove("secret");
+            fields.remove("external_controller");
+        }
         let hints = regions::Hints::collect(config.proxies.as_deref().unwrap_or_default());
         drop(config);
         let db = state
@@ -1964,6 +2071,36 @@ fn encode_proxy_name(name: &str) -> String {
     url::form_urlencoded::byte_serialize(name.as_bytes())
         .collect::<String>()
         .replace('+', "%20")
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct GroupSelection {
+    now: String,
+    fixed: Option<String>,
+}
+
+// Only send the chosen member and pin back to the node picker. Other groups,
+// histories and large provider lists do not change on a manual selection.
+async fn group_selection(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<GroupSelection>, ApiError> {
+    let path = format!("/proxies/{}", encode_proxy_name(&name));
+    let response = controller_request(&state, reqwest::Method::GET, &path)
+        .await?
+        .send()
+        .await
+        .map_err(internal_error)?;
+    if !response.status().is_success() {
+        return Err((response.status(), "无法读取策略组".into()));
+    }
+    let mut selection = response
+        .json::<GroupSelection>()
+        .await
+        .map_err(internal_error)?;
+    // Meow spells automatic selection as an empty pin, the UI uses null.
+    selection.fixed = selection.fixed.filter(|name| !name.is_empty());
+    Ok(Json(selection))
 }
 
 async fn select_core_proxy(
@@ -2233,6 +2370,20 @@ async fn update_app_routing(
                 .map_err(internal_error)?
                 .enabled)
         && state.meow.lock().await.status() == Status::Running;
+    if reload {
+        let config = state.config.read().await.clone();
+        let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+        if let Some(prepared) =
+            live_reload::Prepared::with_routing(&state, &config, &chain, next.clone()).await?
+        {
+            prepared
+                .apply(&state, &chain, || {
+                    next.save(&state.config_path).map_err(|e| e.to_string())
+                })
+                .await?;
+            return Ok(Json(next));
+        }
+    }
     let tun = reload && tun_enabled(&state).await?;
     next.save(&state.config_path).map_err(internal_error)?;
     if reload {

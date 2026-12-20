@@ -20,7 +20,7 @@ pub(super) fn compatible(old: &Config, next: &Config) -> bool {
         && old.log_level == next.log_level
 }
 
-fn local_controller(config: &Config) -> bool {
+pub(super) fn local_controller(config: &Config) -> bool {
     let host = config
         .external_controller
         .as_deref()
@@ -59,6 +59,43 @@ fn runtime_yaml(
     }
 }
 
+// PATCH changes only the mode on Meow's live tunnel. Existing connections,
+// TUN sessions and selector choices do not have to be rebuilt.
+async fn set_mode(state: &AppState, mode: &str) -> Result<(), ApiError> {
+    let response = controller_request(state, reqwest::Method::PATCH, "/configs")
+        .await?
+        .json(&serde_json::json!({"mode":mode}))
+        .send()
+        .await
+        .map_err(internal_error)?;
+    if !response.status().is_success() {
+        return Err((response.status(), "内核未能切换代理模式".into()));
+    }
+    let live = core_json(State(state.clone()), "/configs").await?;
+    if !live["mode"]
+        .as_str()
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(mode))
+    {
+        return Err((StatusCode::BAD_GATEWAY, "内核未能切换代理模式".into()));
+    }
+    Ok(())
+}
+
+pub(super) async fn apply_mode(state: &AppState, mode: &str, yaml: &str) -> Result<(), ApiError> {
+    let previous = state.config.read().await.mode.clone();
+    let change = set_mode(state, mode).await.and_then(|()| {
+        ProfileStore::write_atomic(&state.config_path, yaml.as_bytes()).map_err(internal_error)
+    });
+    if let Err(error) = change {
+        // A timeout can happen after the controller has already committed.
+        if set_mode(state, &previous).await.is_err() {
+            return Err(internal_error("无法恢复上次配置，请检查端口并重启内核"));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub(super) struct Prepared {
     payload: String,
     tun: bool,
@@ -70,6 +107,16 @@ impl Prepared {
         config: &Config,
         chain: &Chain,
     ) -> Result<Option<Self>, ApiError> {
+        let routing = Routing::load(&state.config_path).map_err(internal_error)?;
+        Self::with_routing(state, config, chain, routing).await
+    }
+
+    pub(super) async fn with_routing(
+        state: &AppState,
+        config: &Config,
+        chain: &Chain,
+        routing: Routing,
+    ) -> Result<Option<Self>, ApiError> {
         if !local_controller(config) {
             return Ok(None);
         }
@@ -77,7 +124,6 @@ impl Prepared {
         let tun = live["tun"]["enable"]
             .as_bool()
             .ok_or_else(|| internal_error("无法读取 TUN 状态"))?;
-        let routing = Routing::load(&state.config_path).map_err(internal_error)?;
         let base = config.clone();
         let selection = chain.clone();
         let payload = tokio::task::spawn_blocking(move || {
@@ -166,6 +212,83 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn failed_mode_changes_restore_live_memory_and_disk() {
+        use serde_json::{json, Value};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let live = Arc::new(std::sync::Mutex::new(String::from("rule")));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let get_live = live.clone();
+        let set_live = live.clone();
+        let count = calls.clone();
+        let router = Router::new().route(
+            "/configs",
+            get(move || async move { Json(json!({"mode":get_live.lock().unwrap().clone()})) })
+                .patch(move |Json(body): Json<Value>| async move {
+                    let i = count.fetch_add(1, SeqCst);
+                    // First fail after applying the patch, then acknowledge a no-op.
+                    if i != 2 {
+                        *set_live.lock().unwrap() = body["mode"].as_str().unwrap().to_owned();
+                    }
+                    if i == 0 {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let mut config = Config {
+            external_controller: Some(addr.to_string()),
+            ..Default::default()
+        };
+        normalize_core_config(&mut config);
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        std::fs::write(&path, &yaml).unwrap();
+        let state = ApiServer::new("127.0.0.1", 0, config.clone(), path.clone(), &yaml).app_state();
+        *state.meow.lock().await = MeowCore::with_test_controller();
+        config.mode = "direct".into();
+        for (index, expected) in [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A directory in place of the destination forces the atomic rename to fail.
+            if index == 2 {
+                std::fs::rename(&path, dir.path().join("saved")).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            let err = apply_config(&state, config.clone(), ConfigSource::Mode)
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, expected);
+            assert_eq!(*live.lock().unwrap(), "rule");
+            assert_eq!(state.config.read().await.mode, "rule");
+            if index == 2 {
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::rename(dir.path().join("saved"), &path).unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), yaml);
+        }
+        assert_eq!(calls.load(SeqCst), 6);
+        assert!(!apply_config(&state, config, ConfigSource::Mode)
+            .await
+            .unwrap());
+        assert_eq!(*live.lock().unwrap(), "direct");
+        assert_eq!(state.config.read().await.mode, "direct");
+        assert!(std::fs::read_to_string(path)
+            .unwrap()
+            .contains("mode: direct"));
+        server.abort();
+    }
+
     #[tokio::test]
     async fn active_tun_survives_profile_and_chain_without_driver_calls() {
         use serde_json::{json, Value};

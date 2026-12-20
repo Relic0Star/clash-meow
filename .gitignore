@@ -9,6 +9,7 @@
 **/.meow-runtime-*.yaml
 **/.meow-update-*/
 **/tun-preference.json
+**/accelerator.json
 *.local.yaml
 *.local.yml
 .env

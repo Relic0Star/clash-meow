@@ -42,6 +42,10 @@ const route=(mode,whitelist=['CURL.exe'],blacklist=['curl.exe'])=>api('/api/app-
   assert.ok((await api('/api/running-apps')).includes('node.exe'));
   const base=fs.readFileSync(file,'utf8');
   await expect('off','PROXY','PROXY');
+  const priority=mode=>api('/api/core/accelerator','PUT',{mode});
+  await priority('always');
+  await expect('explicit local port while yielding','PROXY','PROXY');
+  await priority('off');
   await route('whitelist');await expect('whitelist','PROXY','DIRECT');
   await route('blacklist');await expect('blacklist','DIRECT','PROXY');
   assert.equal(fs.readFileSync(file,'utf8'),base);
@@ -53,7 +57,7 @@ const route=(mode,whitelist=['CURL.exe'],blacklist=['curl.exe'])=>api('/api/app-
   await route('whitelist',[]);await expect('empty whitelist','DIRECT','DIRECT');
   await route('blacklist',[],[]);await expect('empty blacklist','PROXY','PROXY');
   await route('whitelist',['node.exe','A (x),x.exe']);await expect('two names','DIRECT','PROXY');
-  const change=async mode=>api('/v1/config','POST',{...await api('/v1/config'),mode});
+  const change=async mode=>api('/api/ui/settings','PATCH',{mode});
   await change('direct');await expect('direct mode','DIRECT','DIRECT');
   await change('global');
   await api('/api/core/groups/GLOBAL/select','PUT',{name:'LocalTest'});

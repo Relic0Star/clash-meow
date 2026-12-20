@@ -27,7 +27,8 @@ async function free(){
  try{
   for(let i=0;i<90;i++){try{if((await api('clash-info')).mixed_port===mixed){owned=true;break}}catch{}await sleep(100)}
   assert(owned);
-  const {regions}=await api('clash-info?regions=true');
+  const display=await api('clash-info?regions=true'),{regions}=display;
+  assert(!('secret' in display));assert(!('external_controller' in display));
   assert.equal(regions[names[12]],'BR');assert.equal(regions[names[13]],'AE');
   if(process.env.MEOW_TEST_MMDB)assert.equal(regions['线路 15'],'SE');
   browser=await chromium.launch({channel:'msedge',headless:true});
@@ -45,9 +46,9 @@ async function free(){
   assert.equal(await p.locator(byValue('pick',names[1])+' strong').innerText(),'Tokyo 02');
   const detect=await p.evaluate(()=>{
    const r=window.MeowRegions;
-   return ['US 1GB','🇫🇷 Japan','東京','骨干线路','SS WS TLS','HK→JP','臺灣','India','印度尼西亚','英国','HKG-2','🇧🇷','Premium','英国伦敦','中国香港','SG01','美国纽约','DE 04','A','B','VIP','JP_03','Dubai','Hanoi','英国 | US'].map(n=>r.identify(n));
+   return ['US 1GB','🇫🇷 Japan','東京','骨干线路','SS WS TLS','HK→JP','臺灣','India','印度尼西亚','英国','HKG-2','🇧🇷','Premium','英国伦敦','中国香港','SG01','美国纽约','DE 04','A','B','VIP','JP_03','Dubai','Hanoi','英国 | US','Sign in here','Try it now','my tunnel','IN-02','us01'].map(n=>r.identify(n));
   });
-  assert.deepEqual(detect,['US','FR','JP','','','JP','TW','IN','ID','GB','HK','BR','','GB','HK','SG','US','DE','','','','JP','AE','VN','GB']);
+  assert.deepEqual(detect,['US','FR','JP','','','JP','TW','IN','ID','GB','HK','BR','','GB','HK','SG','US','DE','','','','JP','AE','VN','GB','','','','IN','US']);
   const sheet=await p.evaluate(async()=>{const img=new Image();img.src='/flags.webp';await img.decode();return [img.naturalWidth,img.naturalHeight]});
   assert.deepEqual(sheet,[1152,864]);
   await go(byValue('pick',names[1]));

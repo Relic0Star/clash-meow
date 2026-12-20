@@ -46,9 +46,10 @@ node verify-app-routing.cjs
 
 ```powershell
 node verify-performance.cjs clash-meow-windows-x64 --check --snapshot --large --resources
+node verify-ui-load.cjs clash-meow-windows-x64
 ```
 
-脚本会启动独立的管理器、Meow 和无窗口 Edge，使用临时目录、动态端口、180 个模拟节点、3,000 条域名规则以及 48 条本机回环连接。它不会启用系统代理或 TUN。对比旧版时，传入旧版解压目录并去掉 `--check` 和 `--snapshot`，避免检查旧版没有的接口。
+性能脚本会启动独立的管理器、Meow 和无窗口 Edge，使用临时目录、动态端口、180 个模拟节点、3,000 条域名规则以及 48 条本机回环连接。它不会启用系统代理或 TUN。对比旧版时，传入旧版解压目录并去掉 `--check` 和 `--snapshot`，避免检查旧版没有的接口。
 
 - 每个页面连续采样 15 轮轮询。输出包含每轮请求数、管理器到 WebView 的平均响应正文大小和轮询耗时中位数。实际使用时的刷新周期仍为 2.5 秒。
 - 批量测速使用固定响应，仅测量界面更新开销。真实网络延迟和代理吞吐量不在该测试范围内。
@@ -56,11 +57,15 @@ node verify-performance.cjs clash-meow-windows-x64 --check --snapshot --large --
 - `--snapshot` 验证连接列表稳定时只传输计数、流量变化时仍更新总量，以及连接总数不变时能识别不同连接。运行 `node verify-proxy-view.cjs clash-meow-windows-x64 --snapshot` 可检验鉴权、普通版本请求及重启后连接池隔离。
 - `--check` 额外验证节点列表不会整表重建、隐藏页面暂停轮询、日志清空后的同步、设置更新和订阅保留。
 
+大列表脚本用 3,000 个模拟节点检查分页、选中项、搜索、自动选择、离屏测速和旧批次取消。它还会检查导入和保存期间的页面跳转、重复提交和内核停止状态。使用 `--baseline` 记录旧版表现。
+
 ## 订阅与链路切换
 
-在 Windows 运行 `node verify-switch.cjs <解压目录>`，脚本会创建 180 个模拟节点和 3,000 条域名规则，分别运行四次订阅切换和四次链路变更，核对策略组、规则和 Meow 子进程 PID。测试旧包时追加 `--baseline`，允许进程重启。脚本使用独立的回环端口，不会开启 TUN。
+在 Windows 运行 `node verify-switch.cjs <解压目录>`，脚本会创建 180 个模拟节点和 3,000 条域名规则，分别测试订阅、链式代理、代理模式和应用分流，核对策略组、规则和 Meow 子进程 PID。普通模式切换还会验证已建立的 HTTP CONNECT 回环隧道能继续收发数据。测试旧包时追加 `--baseline`，允许进程重启。脚本使用独立的回环端口，不会开启 TUN。
 
 控制器、端口和启动参数兼容时，管理器通过本地 Meow 的 `PUT /configs` 更新运行配置，保留实际 TUN 开关及启动时选定的地址，校验链路和网卡状态后再保存。仅运行时配置带有启用状态，订阅和磁盘上的基础配置不记录临时网卡状态。配置超过接口大小限制、控制器不在本机或监听参数变化时沿用完整重启流程。内核切换规则时可能关闭现有 TCP 连接，Fake-IP 地址池变化时可能重建网卡。
+
+仅切换代理模式、未启用应用分流及代理链时，通过本机控制器的 `PATCH /configs` 应用模式，确认生效后保存。控制器拒绝、实际状态不符或落盘失败时回滚。应用分流使用与订阅切换相同的运行配置更新流程。
 
 界面使用 `PUT /api/core/tun` 并传入 `{"enable":true,"background":true}`。返回的 `pending` 表示目标状态，`enable` 为已确认的状态。通过 `GET /api/core/tun` 查询完成情况。省略 `background` 时仍等待最终结果。运行 `cargo test --locked live_reload` 可用模拟控制器验证网卡状态、写入顺序及驱动等待期间的页面读取。
 
@@ -82,13 +87,21 @@ node verify-performance.cjs clash-meow-windows-x64 --check --snapshot --large --
 
 在 Windows 执行 `node verify-chain.cjs <解压目录> --ui` 可用本地 HTTP CONNECT 转发器、UDP 接收端及 Edge 验证链路顺序、故障、回滚、分流、重启和界面。去掉 `--ui` 可仅运行网络与 API 测试。脚本使用临时配置和独立回环端口，不启用系统代理或 TUN。
 
+## 加速器优先
+
+`PUT /api/core/accelerator` 接收 `{"mode":"off"}`、`{"mode":"auto"}` 或 `{"mode":"always"}`。从 `GET /api/core/tun` 返回的 `accelerator` 读取当前模式、实际避让状态和错误。选择保存在 `data/accelerator.json`，不覆盖原 TUN 偏好。
+
+自动模式在 Windows 上通过 `NotifyRouteChange2` 监听 IPv4 路由变化，用 `GetIpForwardTable2` 和 `GetIfEntry2` 读取路由及接口状态。过滤自身网卡、物理网关、回环、只在本地使用的网段和未连接的网卡。检测到冲突时只暂停本实例的 TUN 和自己接管的系统代理。避让期间每两秒采样一次，连续三次未检测到冲突后恢复。关闭和始终避让模式不轮询路由。
+
+`cargo test --locked accelerator` 覆盖 Windows 路由通知、网络重连、读取失败、状态持久化和延迟恢复。测试脚本不会变更外部网卡和路由。
+
 ## Windows 网卡和安装升级回归测试
 
-在管理员 PowerShell 中运行 `node verify-tun-switch.cjs <解压目录>`。脚本使用真实的独立 Wintun 网卡和 198.19.232.1/30，运行前请确认该地址空闲。自动路由、接口探测和 DNS 劫持均关闭。脚本检查跨 Fake-IP 配置切换、关闭后的连接状态、再次开启耗时并停止测试内核。对比旧版时追加 `--baseline`。
+在管理员 PowerShell 中运行 `node verify-tun-switch.cjs <解压目录>`。脚本使用真实的独立 Wintun 网卡和 198.19.232.1/30，运行前请确认该地址空闲。自动路由、接口探测和 DNS 劫持均关闭。脚本检查跨 Fake-IP 配置切换、模式切换、分流、加速器避让、重启、偏好恢复、关闭后的连接状态和再次开启耗时。已有其他虚拟网卡接管公网路由时，可追加 `--expect-conflict` 强制验证自动检测。对比旧版时追加 `--baseline`。
 
 运行 `.\verify-installer.ps1 -Directory <解压目录> -Compiler <ISCC.exe 路径>` 可编译独立测试安装程序。它在临时目录创建两个模拟旧版托盘窗口，验证只退出目标实例、保留配置和订阅、替换程序文件。测试不创建快捷方式或卸载项，不启动安装后的客户端。实际跨权限提升需要手动确认。
 
-`node verify-config.cjs <解压目录>` 同时覆盖订阅响应头、仅更新用量、配置不变、更新失败回滚和清除链接后的缓存。运行 `node verify-preferences.cjs <解压目录>` 可验证四种语言下的额度、超额、过期和缺失状态。
+`node verify-config.cjs <解压目录>` 同时覆盖大于 2 MiB 的配置导入与编辑、换行 Base64、订阅响应头、后台查询乱序、登录页误响应、配置不变、失败回滚和清除链接后的缓存。运行 `node verify-preferences.cjs <解压目录>` 可验证四种语言下的额度、超额、过期和缺失状态。
 
 ## 节点旗帜
 

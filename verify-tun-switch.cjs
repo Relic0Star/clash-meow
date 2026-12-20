@@ -28,11 +28,58 @@ async function free(){const s=net.createServer().listen(0,'127.0.0.1');await onc
    const t=performance.now();await api('profiles/'+id+'/activate','POST');switches.push(+(performance.now()-t).toFixed(1));
    assert.equal((await api('core/tun')).enable,true);assert.equal((await api('profiles')).current,id);
   }
+  const modes=[],routing=[];
+  const confirmTun=async()=>{
+   const tun=await api('core/tun');
+   assert.equal(tun.enable,true);assert.equal(tun.saved,true);
+   assert.equal((await api('profiles')).current,initial);
+  };
+  for(const mode of ['direct','global','rule']){
+   const t=performance.now();await api('ui/settings','PATCH',{mode});modes.push(+(performance.now()-t).toFixed(1));
+   assert.equal((await api('clash-info')).mode,mode);await confirmTun();
+  }
+  for(const mode of ['whitelist','blacklist','off']){
+   const setting={mode,whitelist:['node.exe'],blacklist:['curl.exe']};
+   const t=performance.now();await api('app-routing','PUT',setting);routing.push(+(performance.now()-t).toFixed(1));
+   assert.deepEqual(await api('app-routing'),setting);await confirmTun();
+  }
+  if(!process.argv.includes('--baseline')){
+   const guard=mode=>api('core/accelerator','PUT',{mode});
+   const status=()=>api('core/tun');
+   const before=fs.readFileSync(file,'utf8');
+   assert.equal((await status()).accelerator.mode,'off');
+   await assert.rejects(guard('unknown'),/422/);
+   const auto=await guard('auto');
+   console.log('Another virtual adapter has public routes:',auto.active);
+   if(process.argv.includes('--expect-conflict'))assert.equal(auto.active,true);
+   assert.equal((await status()).enable,!auto.active);
+   const held=await guard('always');
+   assert.deepEqual(held,{mode:'always',active:true,error:null});
+   assert.equal((await status()).enable,false);assert.equal((await status()).saved,true);
+   await assert.rejects(toggle(true),/409/);
+   assert.equal(fs.readFileSync(file,'utf8'),before);
+   assert.equal(JSON.parse(fs.readFileSync(path.join(cwd,'data','accelerator.json'),'utf8')),'always');
+   for(const id of [second,initial]){
+    await api('profiles/'+id+'/activate','POST');
+    assert.equal((await status()).enable,false);
+   }
+   await api('core/reload','POST');assert.equal((await status()).enable,false);
+   await api('core/stop','POST');await api('core/start','POST');
+   const after=await status();
+   assert.equal(after.enable,false);assert.equal(after.saved,true);assert.equal(after.pending,null);
+   assert.equal(after.accelerator.active,true);
+   assert.equal((await guard('off')).active,false);await confirmTun();
+   console.log('PASS accelerator priority, activation and restart while paused, saved TUN resume');
+  }
   const off=await toggle(false),warm=await toggle(true);await toggle(false);
-  console.log({cold,switches,off,warm});
+  if(!process.argv.includes('--baseline')){
+   for(const mode of ['always','off'])await api('core/accelerator','PUT',{mode});
+   const tun=await api('core/tun');assert(!tun.enable&&!tun.saved);
+  }
+  console.log({cold,switches,modes,routing,off,warm});
   const status=execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"(Get-NetAdapter -IncludeHidden -Name '"+name+"' -ErrorAction SilentlyContinue).Status;exit 0"],{encoding:'utf8',windowsHide:true}).trim();
   console.log('Inactive adapter:',status||'removed');assert(!status||status==='Disconnected'||status==='Disabled');
-  if(!process.argv.includes('--baseline')){assert(warm<1000,'adapter was recreated');assert(Math.max(...switches)<1300,'slow profile reload')}
+  if(!process.argv.includes('--baseline')){assert(warm<1000,'adapter was recreated');assert(Math.max(...switches)<1300,'slow profile reload');assert(Math.max(...modes,...routing)<500,'mode or routing restarted the core')}
  }catch(e){
   if(owned)console.log((await api('logs')).logs.filter(l=>/TUN|Wintun|adapter|error/i.test(l)).slice(-9).map(l=>l.slice(-190)));
   throw e;

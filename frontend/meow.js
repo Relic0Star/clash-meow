@@ -7,6 +7,7 @@ const clean=v=>String(v??'').replace(/https?:\/\/\S+/gi,tr('[链接已隐藏]'))
 const pageTitles=()=>({home:tr('概览'),nodes:tr('代理节点'),chain:tr('链式代理'),profiles:tr('订阅'),apps:tr('应用分流'),connections:tr('连接'),rules:tr('规则'),logs:tr('日志'),settings:tr('设置')});
 let names=pageTitles();
 const paths={
+ game:'M7 6h10c2 0 3 2 3.5 4l1.3 7c.4 2.4-2 3.4-3.5 1.8L15 15H9l-3.3 3.8C4.2 20.4 1.8 19.4 2.2 17l1.3-7C4 8 5 6 7 6ZM6 10.5h4M8 8.5v4m7-1h.1m2-2h.1',
  external:'M14 4h6v6M20 4 10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5',
  globe:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2c-5 5-5 15 0 20 5-5 5-15 0-20Z',
  download:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
@@ -207,6 +208,7 @@ async function readNodes(){
  groups=model.groups.filter(g=>!g.hidden);
  if(model.global) info.mode==='global'?groups.unshift(model.global):groups.push(model.global);
  groupName=group()?.name||'';
+ model.hasNodes=groups.some(item=>item.members.some(m=>m.kind==='node'&&canLocate(m.name)));
 }
 function control(){
  const other=!sys.managed&&(sys.enabled||sys.pac);
@@ -295,16 +297,45 @@ function showDelay(name,ms){
   button.textContent=ms===-1?tr('测速中'):ms===0?tr('超时'):ms+' ms';
  }
 }
+function selectionCaption(){
+ const name=group()?.now;
+ return tr('当前选择 · ')+nodeCaption(name||tr('无'),!!model.records?.[name]);
+}
+function paintSelection(g){
+ // Keep the clicked card, focus, scroll position and live delay buttons intact.
+ if(page==='home')return renderList();
+ const filter=document.querySelector('.filter');
+ filter.querySelector('.muted').innerHTML=selectionCaption();
+ const auto=filter.querySelector('[data-action=auto]');
+ if(!g.fixed)auto?.remove();
+ else if(!auto)filter.insertAdjacentHTML('beforeend',btn('auto',tr('恢复自动选择')));
+ let found=false;
+ for(const pick of $('list').querySelectorAll('.pick')){
+  const selected=pick.dataset.value===g.now;
+  pick.parentElement.classList.toggle('selected',selected);
+  found||=selected;
+ }
+ listMarkup='';
+ // An automatic group can move to a member beyond the visible page.
+ if(!found)renderList();
+}
 function nodes(){
  const g=group(),list=members();
- if(!g||!groups.some(item=>item.members.some(m=>m.kind==='node'&&!['DIRECT','REJECT','REJECT-DROP','PASS','COMPATIBLE'].includes(m.name))))return `<div class="card empty">${tr('暂无可用节点，请先导入并启用订阅或本地配置。')}<br>`+btn('profiles',tr('管理订阅'),'','flat')+'</div>';
+ if(!g||!model.hasNodes)return `<div class="card empty">${tr('暂无可用节点，请先导入并启用订阅或本地配置。')}<br>`+btn('profiles',tr('管理订阅'),'','flat')+'</div>';
  if(!list.length)return empty(tr('没有匹配的节点'));
- return '<div class="grid">'+list.map(m=>{
+ // Keep the active node visible even when it falls outside the first page.
+ // Search and batch tests use members() and always cover the complete result.
+ const visible=list.slice(0,limit);
+ if(list.length>limit&&!visible.some(m=>m.name===g.now)){
+  const current=list.find(m=>m.name===g.now);
+  if(current){visible.pop();visible.unshift(current)}
+ }
+ return '<div class="grid">'+visible.map(m=>{
   const n=m.name,r=model.records[n],selected=g.now===n,ms=delays.has(n)?delays.get(n):r?.history?.at(-1)?.delay;
   const place=locationOf(n,m.kind==='node');
   const label=ms===-1?tr('测速中'):ms===0?tr('超时'):ms?ms+' ms':icon('speed')+tr('测速');
-  return `<div class="node ${selected?'selected':''}"><button class="pick" data-action="pick" data-value="${esc(n)}" title="${esc(n)}">${flagTile(place)}<div><strong>${esc(place.name)}</strong><small class="ellipsis">${selected?tr('✓ 已选 · '):''}${place.label?esc(place.label)+' · ':''}${esc(r?.type||tr('策略组'))}</small></div></button>${infoNode(n)||['DIRECT','REJECT'].includes(n)?'':btn('delay',label,n,delayClass(ms))}</div>`;
- }).join('')+'</div>';
+  return `<div class="node ${selected?'selected':''}"><button class="pick" data-action="pick" data-value="${esc(n)}" title="${esc(n)}">${flagTile(place)}<div><strong>${esc(place.name)}</strong><small class="ellipsis"><span class="picked">${tr('✓ 已选 · ')}</span>${place.label?esc(place.label)+' · ':''}${esc(r?.type||tr('策略组'))}</small></div></button>${canLocate(n)&&m.kind!=='unresolved'?btn('delay',label,n,delayClass(ms)):''}</div>`;
+ }).join('')+'</div>'+(list.length>limit?btn('more',tr('加载更多 · 共 {0} 条',list.length),'','flat'):'');
 }
 
 const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
@@ -322,7 +353,24 @@ function animateView(){
  const blocks=[...$('view').children];
  blocks.forEach((el,i)=>enter(el,appear,245,Math.min(i,4)*28));
 }
+function acceleratorCard(){
+ const {mode='off',active,error}=tun.accelerator||{};
+ const text=error?tr(error):active?tr('正在避让 · TUN 和本软件的系统代理已暂停，本地代理端口可用'):mode==='auto'?tr('监测中 · 检测到其他虚拟网卡接管公网路由后自动暂停代理'):tr('与游戏加速器同时使用时，可让 Clash 暂停接管网络');
+ const options=[['off',tr('关闭')],['auto',tr('自动避让')],['always',tr('始终避让')]];
+ return `<div id="acceleratorCard" class="card row ${active?'yielding':''}"><div class="tools"><span class="tile">${icon('game')}</span><div><h3><label for="acceleratorMode">${tr('加速器优先')}</label></h3><small id="acceleratorHint" role="status" class="${error?'danger':''}">${esc(text)}</small></div></div>
+ <select id="acceleratorMode" aria-describedby="acceleratorHint" ${tunBusy()||changing?'disabled':''}>${options.map(([key,label])=>`<option value="${key}" ${mode===key?'selected':''}>${label}</option>`).join('')}</select></div>`;
+}
+function changeAccelerator(input){
+ const mode=input.value,previous=tun.accelerator?.mode||'off';
+ input.value=previous;
+ if(changing||busy||tunBusy()||mode===previous)return;
+ const apply=()=>startChange('accelerator',()=>send('/api/core/accelerator','PUT',{mode}));
+ if(mode==='off')return apply();
+ const hint=mode==='auto'?tr('其他虚拟网卡接管公网路由时自动避让，冲突消失后恢复。未检测到加速器时请选「始终避让」。'):tr('立即避让，直到手动关闭。重新启动后依然有效。');
+ confirmAction(tr('加速器优先'),hint+' '+tr('避让会暂停所有应用的 TUN 和 Clash 系统代理，部分连接可能中断或改为直连。手动指定本地代理端口的应用仍可走 Clash。'),apply);
+}
 function tunLabel(){
+ if(tun.accelerator?.active&&!tun.enable)return tun.saved?tr('已暂停 · 避让结束后恢复'):tr('已暂停 · 加速器优先');
  if(tunBusy())return tun.pending?tr('正在启动虚拟网卡…'):tr('正在关闭虚拟网卡…');
  if(tun.enable)return tr('已启用 · 下次启动自动恢复');
  if(tun.saved)return tr('恢复失败，请重试或取消自动恢复');
@@ -335,7 +383,11 @@ function paintTun(){
  el.setAttribute('aria-busy',String(pending));
  el.setAttribute('aria-checked',String(!!tun.enable));
  el.dataset.target=String(pending?tun.pending:tun.enable);
- el.disabled=pending;
+ el.disabled=pending||!!tun.accelerator?.active;
+ const pick=$('acceleratorMode');
+ if(pick)pick.disabled=pending||!!changing;
+ const proxy=$('proxy')?.querySelector('[data-action=proxy]');
+ if(proxy)proxy.disabled=!!tun.accelerator?.active&&!sys.managed;
  $('tunLabel').textContent=tunLabel();
  $('tunForget').hidden=!tun.saved||tun.enable||pending;
  $('tunCard').classList.toggle('tuning',pending);
@@ -421,7 +473,7 @@ function paintChainChoices(){
 async function saveChain(enabled){
  const next={enabled,hops:enabled?draftHops:chain.hops};
  chain=await send('/api/proxy-chain','PUT',next);draftHops=page==='chain'?[...chain.hops]:null;chainDelay=null;
- testGeneration++;groupName='';delays.clear();info.chain=enabled?chain.hops:null;
+ resetTests();groupName='';info.chain=enabled?chain.hops:null;
  if(!runtime.coreHealthy&&enabled)await send('/api/core/start');
  notice(enabled?tr('链路已加载'):tr('已恢复原代理模式'));
 }
@@ -460,7 +512,7 @@ async function chainAction(a,v){
 function home(){
  return `<div class="hero"><div class="card scene" id="proxy">${control()}</div><div class="card stats" id="stats"></div></div>
  <div class="controls"><div class="card row"><div class="tools"><span class="tile">${icon('rules')}</span><h3>${tr('代理模式')}</h3></div>${info.chain?btn('chain',tr('链式代理')+icon('more'),'','flat'):`<div class="seg">${['rule','global','direct'].map((m,i)=>btn('mode',[tr('规则'),tr('全局'),tr('直连')][i],m,m===info.mode?'active':'')).join('')}</div>`}</div>
- <div class="card row" id="tunCard"><div class="tools"><span class="tile">${icon('tun')}</span><div><h3>${tr('TUN 模式')}</h3><small id="tunLabel" role="status">${tunLabel()}</small><button hidden id="tunForget" class="flat" data-action="forgetTun">${tr('取消自动恢复')}</button></div></div><button id="tunSwitch" class="switch" role="switch" aria-label="${tr('TUN 模式')}" aria-checked="${!!tun.enable}" data-action="tun"></button></div></div>
+ <div class="card row" id="tunCard"><div class="tools"><span class="tile">${icon('tun')}</span><div><h3>${tr('TUN 模式')}</h3><small id="tunLabel" role="status">${tunLabel()}</small><button hidden id="tunForget" class="flat" data-action="forgetTun">${tr('取消自动恢复')}</button></div></div><button id="tunSwitch" class="switch" role="switch" aria-label="${tr('TUN 模式')}" aria-checked="${!!tun.enable}" data-action="tun"></button></div>${acceleratorCard()}</div>
  ${info.chain?chainSummary():`<div class="row section"><div class="tools"><h2>${tr('快捷节点')}</h2><span class="pill ellipsis">${esc(group()?.name||tr('暂无策略组'))}</span></div><div class="tools">${btn('batch',icon('speed')+tr('测速'))}${btn('nodes',tr('全部节点')+icon('more'),'','flat')}</div></div><div id="list">${nodes()}</div>`}`;
 }
 // Only format visible rows. A search still counts matches past the current page.
@@ -531,7 +583,7 @@ function appsView(){
 function updateAppList(){
  if(page!=='apps'||!draftApps)return;
  const dirty=!!appDirty();
- $('actions').innerHTML=`<span class="muted">${dirty?tr('尚未应用 · 保存后会切换链路'):tr('当前 · ')+appModes[savedApps.mode][0]}</span>`+
+ $('actions').innerHTML=`<span class="muted">${dirty?tr('尚未应用 · 请保存分流设置'):tr('当前 · ')+appModes[savedApps.mode][0]}</span>`+
   (dirty?btn('resetApps',tr('撤销')):'')+`<button class="primary" data-action="saveApps" ${dirty?'':'disabled'}>${tr('保存并应用')}</button>`;
  if(!$('pickedApps'))return;
  const names=activeNames(),chosen=new Set(names);
@@ -559,11 +611,11 @@ async function loadRunningApps(){
  catch{runningApps=[];notice(tr('无法获取进程列表，仍可手动添加应用'))}
 }
 async function saveApps(){
- const save=async()=>{
+ const save=()=>startChange('apps',async()=>{
   savedApps=await send('/api/app-routing','PUT',draftApps);
-  draftApps=structuredClone(savedApps);
-  await refresh();notice(tr('已应用 · ')+appModes[savedApps.mode][0]);
- };
+  draftApps=page==='apps'?structuredClone(savedApps):null;
+  notice(tr('已应用 · ')+appModes[savedApps.mode][0]);
+ });
  if(draftApps.mode==='whitelist'&&!activeNames().length)
   return confirmAction(tr('白名单为空'),tr('保存后所有应用都将直连。确定继续？'),save);
  await save();
@@ -588,7 +640,7 @@ document.addEventListener('input',e=>{
  if(e.target.id==='appSearch'){appSearch=e.target.value;updateAppList()}
 });
 document.addEventListener('change',e=>{
- if(e.target.id==='appFiles'&&!busy&&draftApps?.mode!=='off'){
+ if(e.target.id==='appFiles'&&!busy&&changing!=='apps'&&draftApps&&draftApps.mode!=='off'){
   addApps([...e.target.files].map(file=>file.name));e.target.value='';
  }
 });
@@ -635,21 +687,27 @@ function profileCard(p){
  ${remote?`<div class="usage">${usageView(p)}</div>`:''}</div>`;
 }
 // Recheck stale account data on page visits without delaying rendering or changing the active YAML.
+const snapshotTime=u=>u?.checked_micros||(u?.checked||0)*1000000;
 function refreshUsage(){
- if(page!=='profiles')return;
+ if(page!=='profiles'||!profiles.items)return;
  for(const p of profiles.items){
   if(usageRequests.size>=2)break;
   if(p.type!=='remote'||p.option?.allow_auto_update===false||usageRequests.has(p.uid))continue;
   if(Date.now()-(p.usage?.checked||0)*1000<15*60000||Date.now()-(usageFailures.get(p.uid)||0)<60000)continue;
   usageRequests.add(p.uid);
+  const previous=snapshotTime(p.usage);
+  const current=()=>profiles.items?.find(item=>item.uid===p.uid&&item.url===p.url);
   send(profilePath(p.uid)+'/usage','POST',null).then(u=>{
-   const item=profiles.items?.find(item=>item.uid===p.uid&&item.url===p.url);
-   if(item&&(!item.usage||item.usage.checked<=u.checked))item.usage=u;
+   if(!u?.checked)throw Error();
+   const item=current();
+   if(item&&snapshotTime(item.usage)<=snapshotTime(u))item.usage=u;
    usageFailures.delete(p.uid);
-  }).catch(()=>usageFailures.set(p.uid,Date.now())).finally(()=>{
+  }).catch(()=>{
+   if(snapshotTime(current()?.usage)<=previous)usageFailures.set(p.uid,Date.now());
+  }).finally(()=>{
    usageRequests.delete(p.uid);
    if(page!=='profiles')return;
-   const card=$('profile-'+p.uid),item=profiles.items?.find(item=>item.uid===p.uid&&item.url===p.url);
+   const card=$('profile-'+p.uid),item=current();
    if(card&&item){
     if(item.usage?.provider){
      const label=card.querySelector('.provider');
@@ -687,7 +745,7 @@ function render(){
   if(page==='connections')actions+=btn('close',tr('断开全部'));
   if(page==='logs')actions+=btn('clear',tr('清空日志'));
   listMarkup=listing();
-  html+=`<div class="filter"><input type="search" id="search" placeholder="${tr('搜索')}${names[page]}" value="${esc(query)}"><span class="muted">${page==='nodes'?tr('当前选择 · ')+nodeCaption(group()?.now||tr('无'),!!model.records[group()?.now]):page==='rules'?rules.length+tr(' 条规则'):''}</span>${page==='nodes'&&group()?.fixed?btn('auto',tr('恢复自动选择')):''}</div><div id="list">${listMarkup}</div>`;
+  html+=`<div class="filter"><input type="search" id="search" placeholder="${tr('搜索')}${names[page]}" value="${esc(query)}"><span class="muted">${page==='nodes'?selectionCaption():page==='rules'?rules.length+tr(' 条规则'):''}</span>${page==='nodes'&&group()?.fixed?btn('auto',tr('恢复自动选择')):''}</div><div id="list">${listMarkup}</div>`;
  }
  $('actions').innerHTML=actions;$('view').innerHTML=html;indexDelayButtons();
  if(page==='apps')updateAppList();
@@ -731,8 +789,8 @@ async function refresh(){
  }
  if(page==='home'||page==='nodes'){
   if(runtime.coreHealthy&&!info.chain){
-   try{await readNodes()}catch(e){groups=[];notice(tr('节点加载失败，请刷新重试'))}
-  }else groups=[];
+   try{await readNodes()}catch(e){model={};groups=[];notice(tr('节点加载失败，请刷新重试'))}
+  }else{model={};groups=[]}
  }
  if(page==='profiles')profiles=await invoke('get_profiles');
  if(page==='rules')rules=runtime.coreHealthy?(await get('/api/core/rules')).rules||[]:[];
@@ -759,8 +817,10 @@ const writes=new Set(['tun','forgetTun','mode','proxy','restart','saveApps','app
 function paintChange(){
  const progress=$('switchProgress');
  progress.hidden=!changing;
- progress.textContent=changing?tr(changing==='chain'?'正在应用链路…':changing==='activate'?'正在切换订阅…':'正在更新订阅…'):'';
+ const labels={accelerator:'正在切换加速器优先模式…',chain:'正在应用链路…',activate:'正在切换订阅…',update:'正在更新订阅…',import:'正在导入配置…',apps:'正在应用分流设置…'};
+ progress.textContent=changing?tr(labels[changing]):'';
  document.body.classList.toggle('switching',!!changing);
+ if($('acceleratorMode'))$('acceleratorMode').disabled=!!changing||tunBusy();
 }
 function startChange(kind,fn){
  if(changing)return;
@@ -785,20 +845,24 @@ async function run(fn){
   if(refreshQueued){refreshQueued=false;void run(refresh)}
  }
 }
-let testGeneration=0;
+let testGeneration=0,probeSession=new AbortController();
+function resetTests(){
+ testGeneration++;batch=0;delays.clear();
+ probeSession.abort();probeSession=new AbortController();
+}
 async function test(n,generation=testGeneration){
  if(delays.get(n)===-1||generation!==testGeneration)return;
  showDelay(n,-1);
  let ms=0;
  try{
-  const result=await invoke('plugin:mihomo|delay_proxy_by_name',{proxyName:n,testUrl:'http://cp.cloudflare.com/generate_204',timeout:8000});
+  const result=await invoke('plugin:mihomo|delay_proxy_by_name',{proxyName:n,testUrl:'http://cp.cloudflare.com/generate_204',timeout:8000,signal:probeSession.signal});
   ms=result.delay||0;
  }catch{}
  if(generation===testGeneration)showDelay(n,ms);
 }
 async function testAll(){
  if(batch)return notice(tr('正在测速'));
- const todo=members().map(m=>m.name).filter(n=>!infoNode(n)&&!['DIRECT','REJECT'].includes(n));
+ const todo=[...new Set(members().filter(m=>m.kind!=='unresolved'&&canLocate(m.name)).map(m=>m.name))];
  if(!todo.length)return notice(tr('没有可测速的节点'));
  const generation=testGeneration;
  let cursor=0;
@@ -808,19 +872,22 @@ async function testAll(){
    while(generation===testGeneration&&cursor<todo.length)await test(todo[cursor++],generation);
   }));
   if(generation===testGeneration)notice(tr("已完成 {0} 个节点的测速",batch));
- }finally{batch=0}
+ }finally{if(generation===testGeneration)batch=0}
 }
 async function patch(payload){
  await send('/api/ui/settings','PATCH',payload);await refresh();notice(tr('配置已保存'));
 }
 const profilePath=id=>'/api/profiles/'+encodeURIComponent(id);
 async function profileAction(a,id){
- const path=profilePath(id);
+ const path=profilePath(id),wasActive=id===profiles.current;
+ let changed=a==='activate';
  if(a==='delete')await send(path,'DELETE');
  else if(a==='activate')await send(path+'/activate');
- else await send(path+'/update','POST',{});
+ else changed=(await send(path+'/update','POST',{}))?.reloaded!==false&&wasActive;
  if(a!=='activate')usageFailures.delete(id);
- testGeneration++;groupName='';delays.clear();if(a==='delete')await refresh();notice(({delete:tr('配置已删除'),activate:tr('配置已启用'),update:tr('配置已更新')})[a]);
+ if(changed){resetTests();groupName=''}
+ if(a==='delete')await refresh();
+ notice(({delete:tr('配置已删除'),activate:tr('配置已启用'),update:tr('配置已更新')})[a]);
 }
 async function action(a,v){
  if(page==='chain'&&Object.hasOwn(names,a)){
@@ -830,7 +897,7 @@ async function action(a,v){
  }
  if(page==='apps'&&Object.hasOwn(names,a)){
   if(a===page)return;
-  if(appDirty())return confirmAction(tr('放弃未保存的修改？'),tr('离开后将保留上次应用的名单。'),()=>{draftApps=null;return action(a,v)});
+  if(changing!=='apps'&&appDirty())return confirmAction(tr('放弃未保存的修改？'),tr('离开后将保留上次应用的名单。'),()=>{draftApps=null;return action(a,v)});
   draftApps=null;appSearch='';
  }
  if(Object.hasOwn(names,a)){if(a==='home'&&info.mode==='global')groupName='GLOBAL';page=a;query='';limit=200;
@@ -841,6 +908,7 @@ async function action(a,v){
   if(page!=='home'&&page!=='nodes'){model={};groups=[]}
   document.querySelector('main').scrollTop=0;return refresh()}
  if(a==='cancel')return $('modal').close();
+ if(page==='apps'&&changing==='apps')return notice(tr('正在应用配置，请稍后再操作'));
  if(page==='apps')return routingAction(a,v);
  if(page==='chain')return chainAction(a,v);
  if(a==='refresh')return refresh();
@@ -868,13 +936,19 @@ async function action(a,v){
   }
   groupName='';return patch({mode:v});
  }
- if(a==='group'){groupName=v;query='';render();enter($('list'),[{opacity:.3,transform:'translateY(5px)'},{opacity:1,transform:'translateY(0)'}]);return}
+ if(a==='group'){groupName=v;query='';limit=200;render();enter($('list'),[{opacity:.3,transform:'translateY(5px)'},{opacity:1,transform:'translateY(0)'}]);return}
  if(a==='pick'||a==='auto'){
   const g=group();await invoke('switch_proxy_node',{groupName:g.name,proxyName:v||g.now,unfix:a==='auto'});
-  await readNodes();render();enter(document.querySelector('.node.selected'),[{transform:'scale(.975)'},{transform:'scale(1)'}],200);if(a==='pick'&&group()?.now!==v)notice(tr('内核当前选择为 ')+group()?.now);return;
+  try{
+   const choice=await get('/api/core/groups/'+encodeURIComponent(g.name)+'/selection');
+   if(!choice.now||!g.members.some(m=>m.name===choice.now))throw Error();
+   g.now=choice.now;g.fixed=choice.fixed||null;
+  }catch{await readNodes()}
+  if(group()===g)paintSelection(g);else render();
+  enter(document.querySelector('.node.selected'),[{transform:'scale(.975)'},{transform:'scale(1)'}],200);if(a==='pick'&&group()?.now!==v)notice(tr('内核当前选择为 ')+group()?.now);return;
  }
  if(a==='more'){limit+=200;return renderList()}
- if(a==='restart'){await invoke('restart_core');testGeneration++;delays.clear();return refresh()}
+ if(a==='restart'){await invoke('restart_core');resetTests();return refresh()}
  if(a==='option'){
   const next=!cfg[v];
   document.querySelector('[data-action=option][data-value="'+v+'"]')?.setAttribute('aria-checked',String(next));
@@ -897,7 +971,10 @@ async function action(a,v){
    const payload={name:data.get('name').trim(),option:{with_proxy:false}};
    if(remote){const url=new URL(data.get('url'));if(!/^https?:$/.test(url.protocol))throw Error(tr('需要 HTTP 或 HTTPS 链接'));payload.url=url.href;payload.name||=url.hostname}
    else{const f=data.get('file');payload.content=f.size?await f.text():data.get('content').trim();if(!payload.content)throw Error(tr('请选择文件或粘贴配置'));payload.name||=f.name||tr('本地配置')}
-   await send('/api/profiles','POST',payload);await refresh();notice(tr('已导入，请选择要启用的配置'));
+   startChange('import',async()=>{
+    await send('/api/profiles','POST',payload);
+    notice(tr('已导入，请选择要启用的配置'));
+   });
   });
  }
 }
@@ -918,7 +995,9 @@ document.addEventListener('click',e=>{
  run(()=>action(a,v));
 });
 document.addEventListener('input',e=>{if(e.target.id==='chainSearch'){chainQuery=e.target.value;chainLimit=100;paintChainChoices()}if(e.target.id==='search'){query=e.target.value;limit=200;renderList()}});
-document.addEventListener('change',e=>{if(e.target.id==='stack'){
+document.addEventListener('change',e=>{
+ if(e.target.id==='acceleratorMode')return changeAccelerator(e.target);
+ if(e.target.id==='stack'){
  if(changing){e.target.value=cfg.tun?.stack||'system';return notice(tr('正在应用配置，请稍后再操作'))}
  if(tunBusy()){e.target.value=cfg.tun?.stack||'system';return notice(tr('TUN 正在切换，请稍后再更改协议栈'))}
  run(()=>patch({tun:{stack:e.target.value}}));
@@ -948,8 +1027,9 @@ async function poll(){
   if(state.coreHealthy!==runtime.coreHealthy)return void run(refresh);
   if(state.coreHealthy)$('warning').hidden=true;
   if(page==='home'){
+   if(!tunRequest&&!tunBusy()&&tun.accelerator&&['active','mode','error'].some(k=>state.accelerator[k]!==tun.accelerator[k]))return void run(refresh);
    if(state.proxy&&['managed','enabled','pac','server'].some(k=>state.proxy[k]!==sys[k])){
-    sys=state.proxy;$('proxy').innerHTML=control();
+    sys=state.proxy;$('proxy').innerHTML=control();paintTun();
    }
    if(state.traffic){traffic(state.traffic);stats()}
   }else if(page==='logs'&&acceptLogs(state))renderList();

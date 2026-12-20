@@ -109,10 +109,15 @@ rules: ["MATCH,DIRECT"]
     assert.equal(refreshes, 1);
     unlisten();
     assert.equal((await invoke('get_proxy_view')).groups.find(g => g.name === '选 择+').now, 'B');
+    const chosen=async name=>window.__MEOW__.get('/api/core/groups/'+encodeURIComponent(name)+'/selection');
+    const manual=await chosen('选 择+');
+    assert.equal(manual.now,'B');assert.deepEqual(Object.keys(manual).sort(),['fixed','now']);
     const selection = { groupName: '自动', proxyName: 'A' };
     await invoke('switch_proxy_node', selection);
     assert.equal((await invoke('get_proxy_view')).groups.find(g => g.name === '自动').fixed, 'A');
+    assert.equal((await chosen('自动')).fixed,'A');
     await invoke('switch_proxy_node', { ...selection, unfix: true });
+    assert.equal((await chosen('自动')).fixed,null);
     assert.equal((await invoke('get_proxy_view')).groups.find(g => g.name === '自动').fixed, null);
     const stalled = net.createServer(socket => socket.setTimeout(1500, () => socket.destroy())).listen(0, '127.0.0.1');
     await once(stalled, 'listening');

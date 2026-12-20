@@ -1,7 +1,7 @@
 (() => {
   const API = location.origin;
-  const get = async (path) => {
-    const response = await fetch(`${API}${path}`, { cache: 'no-store' });
+  const get = async (path,signal) => {
+    const response = await fetch(`${API}${path}`, { cache: 'no-store',signal });
     if (!response.ok) {
       const error = new Error(await response.text());
       error.status = response.status;
@@ -30,9 +30,9 @@
   // Start once per UI load. The headless manager stays idle until a UI or API requests it.
   // All initial queries share the same readiness check. Later polls never undo an explicit stop.
   let startup = send('/api/core/start').catch(error => console.warn('[Meow] 启动失败', error));
-  const coreGet = async path => {
+  const coreGet = async (path,signal) => {
     await startup;
-    return get(path);
+    return get(path,signal);
   };
   const restartCore = async () => {
     const pending = send('/api/core/reload');
@@ -127,7 +127,7 @@
       }
       const s = await coreGet('/api/ui/runtime' + (query.toString() ? '?' + query : ''));
       return {
-        proxy:s.proxy, traffic:s.traffic, logs:s.logs, revision:s.revision, append:s.append, retained:s.retained,
+        proxy:s.proxy, accelerator:s.accelerator??{mode:'off',active:false,error:null}, traffic:s.traffic, logs:s.logs, revision:s.revision, append:s.append, retained:s.retained,
         core: s.core, coreHealthy: s.healthy, mode: s.healthy ? 'Sidecar' : 'NotRunning',
         coreFailure: s.error ? { kind: 'startFailed', detail: s.error } : null,
         service: 'unavailable', serviceUnavailableReason: null, pendingAction: null,
@@ -149,12 +149,12 @@
       return { version: `Meow ${version}`, meta: false };
     },
     'plugin:mihomo|get_rules': () => coreGet('/api/core/rules'),
-    'plugin:mihomo|delay_proxy_by_name': async ({proxyName, testUrl, timeout}) => {
+    'plugin:mihomo|delay_proxy_by_name': async ({proxyName, testUrl, timeout, signal}) => {
       const query = new URLSearchParams();
       if (testUrl) query.set('url', testUrl);
       if (timeout) query.set('timeout', timeout);
       try {
-        return await coreGet(`/api/core/proxies/${encodeURIComponent(proxyName)}/delay?${query}`);
+        return await coreGet(`/api/core/proxies/${encodeURIComponent(proxyName)}/delay?${query}`,signal);
       } catch (error) {
         // Verge retries a timeout once and renders it as a timeout instead of a blank cell.
         if (error.status === 408 || error.status === 504) return { delay: 0 };
