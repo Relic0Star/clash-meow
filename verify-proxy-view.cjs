@@ -10,8 +10,6 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const vm = require('node:vm');
 
-const managerPort = Number(process.env.MEOW_TEST_PORT || 9090);
-const origin = 'http://127.0.0.1:' + managerPort;
 const directory = path.resolve(__dirname, process.argv[2] || 'clash-meow-windows-x64');
 
 async function unusedPort(port = 0) {
@@ -23,7 +21,8 @@ async function unusedPort(port = 0) {
 }
 
 async function verify() {
-  await unusedPort(managerPort);
+  const managerPort = await unusedPort(Number(process.env.MEOW_TEST_PORT || 0));
+  const origin = 'http://127.0.0.1:' + managerPort;
   const controller = '127.0.0.1:' + await unusedPort();
   const mixedPort = await unusedPort();
   const exe = path.join(directory, 'clash-meow.exe');
@@ -77,6 +76,18 @@ rules: ["MATCH,DIRECT"]
     const [view, runtime] = await Promise.all([invoke('get_proxy_view'), invoke('get_runtime_state')]);
     assert.equal(starts, 1);
     assert.equal(runtime.coreHealthy, true);
+    if(process.argv.includes('--snapshot')){
+      const url='http://'+controller+'/version';
+      const denied=await fetch(url,{headers:{'x-meow-snapshot':'connections'}});
+      assert.equal(denied.status,401);assert.equal(denied.headers.has('x-meow-snapshot'),false);
+      const normal=await fetch(url,{headers:{authorization:'Bearer local-test'}});
+      assert.equal(normal.headers.has('x-meow-snapshot'),false);
+      assert.ok((await normal.json()).version);
+      const summary=await fetch(url,{headers:{authorization:'Bearer local-test','x-meow-snapshot':'summary'}});
+      assert.equal(summary.headers.get('x-meow-snapshot'),'1');
+      assert.deepEqual(Object.keys(await summary.json()).sort(),['connectionCount','downloadTotal','uploadTotal']);
+      console.log('PASS authenticated summary and normal controller compatibility');
+    }
     const runtimeConfig = await invoke('get_runtime_config');
     assert.equal(runtimeConfig['unified-delay'], true);
     assert.equal(runtimeConfig['tcp-concurrent'], true);
@@ -118,6 +129,13 @@ rules: ["MATCH,DIRECT"]
       const reloaded = await invoke('restart_core');
       assert.equal(reloaded.healthy, true);
       assert.equal((await invoke('get_proxy_view')).groups.length, 3);
+      if(process.argv.includes('--snapshot')){
+        const after=await invoke('get_runtime_state',{overview:true});
+        assert.equal(after.coreHealthy,true);
+        assert.equal(typeof after.traffic.connectionCount,'number');
+        const list=await (await fetch(origin+'/api/ui/connections')).json();
+        assert.ok(Array.isArray(list.connections));
+      }
     }
     const other = await send('/api/profiles', 'POST', {
       content: yaml.replaceAll('外层', '另一组').replace('secret: local-test', ''), name: '第二份配置',

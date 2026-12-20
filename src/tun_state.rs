@@ -19,6 +19,8 @@ pub struct Progress {
 }
 
 pub struct TunState {
+    #[cfg(windows)]
+    pub adapter: std::sync::Arc<crate::wintun::Reservation>,
     path: PathBuf,
     progress: Mutex<Progress>,
 }
@@ -31,12 +33,19 @@ impl TunState {
             .and_then(|bytes| serde_json::from_slice::<Preference>(&bytes).ok())
             .is_some_and(|p| p.enabled);
         Self {
+            #[cfg(windows)]
+            adapter: Default::default(),
             path,
             progress: Mutex::new(Progress {
                 saved,
                 ..Progress::default()
             }),
         }
+    }
+
+    #[cfg(windows)]
+    pub fn previously_used(&self) -> bool {
+        self.path.is_file()
     }
 
     pub fn snapshot(&self) -> Progress {
@@ -94,7 +103,11 @@ mod tests {
 // Meow normally retries a conflicting IPv4 address twice, creating a new
 // Windows device each time. Pick its fallback before starting the driver.
 #[cfg(windows)]
-pub fn choose_address(tun: &mut crate::config::TunConfig, dns: Option<&crate::config::DnsConfig>) {
+pub fn choose_address(
+    tun: &mut crate::config::TunConfig,
+    dns: Option<&crate::config::DnsConfig>,
+    owned: Option<u32>,
+) {
     if tun.inet4_address.is_some() {
         return;
     }
@@ -111,7 +124,7 @@ pub fn choose_address(tun: &mut crate::config::TunConfig, dns: Option<&crate::co
                 .is_some_and(|(ip, _)| ip.parse::<std::net::Ipv4Addr>().is_ok())
         })
     });
-    let addresses = local_v4();
+    let addresses = local_v4(owned);
     if let Some(cidr) = select_v4(range, fake_ip, explicit.map(String::as_str), &addresses) {
         tun.inet4_address = Some(serde_json::Value::String(cidr));
     }
@@ -164,7 +177,7 @@ fn select_v4(
 }
 
 #[cfg(windows)]
-fn local_v4() -> Vec<std::net::Ipv4Addr> {
+fn local_v4(owned: Option<u32>) -> Vec<std::net::Ipv4Addr> {
     use std::mem::{offset_of, size_of};
     use windows::Win32::NetworkManagement::IpHelper::{
         GetIpAddrTable, MIB_IPADDRROW_XP, MIB_IPADDRTABLE,
@@ -200,6 +213,7 @@ fn local_v4() -> Vec<std::net::Ipv4Addr> {
         };
         return rows
             .iter()
+            .filter(|r| Some(r.dwIndex) != owned)
             .map(|r| std::net::Ipv4Addr::from(r.dwAddr.to_ne_bytes()))
             .collect();
     }

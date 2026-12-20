@@ -16,6 +16,92 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const MAX_LOG_LINES: usize = 2000;
+const MAX_LOG_BYTES: u64 = 8192;
+
+// A live controller alone does not prove that Meow bound its proxy listeners.
+// The kernel can continue with a failed listener. Check local TCP endpoints
+// before spawning it and never use another process's controller as readiness.
+pub(crate) fn check_listeners(config: &Config, running: Option<&Config>) -> Result<()> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+    fn endpoints(c: &Config) -> Result<Vec<SocketAddr>> {
+        let addr = if !c.allow_lan {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            match c.bind_address.trim() {
+                "*" | "" => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                "localhost" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                ip => ip
+                    .trim_matches(['[', ']'])
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("监听地址无效"))?,
+            }
+        };
+        let mut result: Vec<_> = [c.port, c.socks_port, c.mixed_port.unwrap_or(0)]
+            .into_iter()
+            .filter(|&p| p != 0)
+            .map(|p| SocketAddr::new(addr, p))
+            .collect();
+        if let Some(controller) = &c.external_controller {
+            let host = controller
+                .trim()
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .trim_end_matches('/');
+            let address = if let Some(port) = host.strip_prefix("localhost:") {
+                format!("127.0.0.1:{port}")
+            } else {
+                host.to_owned()
+            };
+            if let Ok(socket) = address.parse::<SocketAddr>() {
+                result.push(socket);
+            }
+        }
+        Ok(result)
+    }
+    let previous = running.map(endpoints).transpose()?.unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    for socket in endpoints(config)? {
+        if !seen.insert(socket.port()) {
+            anyhow::bail!("本地监听端口不能重复");
+        }
+        // An unchanged port can still belong to our old instance. Check it
+        // again after the old child exits, including a change of bind address.
+        if previous.iter().any(|s| s.port() == socket.port()) {
+            continue;
+        }
+        TcpListener::bind(socket)
+            .map_err(|_| anyhow::anyhow!("端口 {} 已被占用或无法监听", socket.port()))?;
+    }
+    Ok(())
+}
+
+pub struct LogSnapshot {
+    pub revision: u64,
+    pub append: bool,
+    pub retained: usize,
+    pub lines: Option<Vec<String>>,
+}
+
+#[derive(Default)]
+struct LogBuffer {
+    revision: u64,
+    lines: VecDeque<String>,
+}
+
+impl LogBuffer {
+    fn push(&mut self, line: String) {
+        if self.lines.len() >= MAX_LOG_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn clear(&mut self) {
+        self.lines.clear();
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
 
 /// Clash Meow 对真实 meow-rs 运行时的生命周期边界。
 /// meow-app 以 `meow.exe -f config.yaml` 进程形式提供内核。
@@ -23,9 +109,11 @@ pub struct MeowCore {
     state: Status,
     path: Option<PathBuf>,
     child: Option<Child>,
+    // Never reuse a socket across different child processes, even at the same address.
+    controller: Option<reqwest::Client>,
     runtime_file: Option<crate::app_routing::RuntimeFile>,
     last_error: Option<String>,
-    logs: Arc<Mutex<VecDeque<String>>>,
+    logs: Arc<Mutex<LogBuffer>>,
 }
 
 impl MeowCore {
@@ -34,10 +122,19 @@ impl MeowCore {
             state: Status::Stopped,
             path: None,
             child: None,
+            controller: None,
             runtime_file: None,
             last_error: None,
-            logs: Arc::new(Mutex::new(VecDeque::new())),
+            logs: Arc::new(Mutex::new(LogBuffer::default())),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_controller() -> Self {
+        let mut core = Self::new();
+        core.state = Status::Running;
+        core.controller = Some(reqwest::Client::builder().no_proxy().build().unwrap());
+        core
     }
 
     pub async fn start(&mut self, config: &Config, config_path: &Path) -> Result<(), Error> {
@@ -48,6 +145,19 @@ impl MeowCore {
             }
             self.child = None;
         }
+        self.controller = None;
+        if let Err(error) = check_listeners(config, None) {
+            self.state = Status::Error;
+            self.last_error = Some(error.to_string());
+            return Err(error);
+        }
+        let controller = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(std::time::Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(4))
+            .build()?;
         let path = config
             .core_path
             .clone()
@@ -105,6 +215,7 @@ impl MeowCore {
         }
         self.path = Some(path);
         self.child = Some(child);
+        self.controller = Some(controller);
         self.runtime_file = runtime_file;
         self.last_error = None;
         self.state = Status::Running;
@@ -125,6 +236,7 @@ impl MeowCore {
         }
         self.last_error = None;
         self.runtime_file = None;
+        self.controller = None;
         self.state = Status::Stopped;
         Ok(())
     }
@@ -135,6 +247,7 @@ impl MeowCore {
                 Ok(None) => Status::Running,
                 Ok(Some(exit)) => {
                     self.child = None;
+                    self.controller = None;
                     self.runtime_file = None;
                     self.state = Status::Error;
                     self.last_error = Some(format!("meow 内核已退出：{exit}"));
@@ -151,6 +264,13 @@ impl MeowCore {
         }
     }
 
+    pub fn controller(&mut self) -> Option<reqwest::Client> {
+        if self.status() != Status::Running {
+            return None;
+        }
+        self.controller.clone()
+    }
+
     pub fn error(&self) -> Option<String> {
         self.last_error.clone()
     }
@@ -158,10 +278,23 @@ impl MeowCore {
         self.path.clone()
     }
     pub fn logs(&self) -> Vec<String> {
-        self.logs
-            .lock()
-            .map(|v| v.iter().cloned().collect())
-            .unwrap_or_default()
+        self.log_snapshot(None).lines.unwrap_or_default()
+    }
+    pub fn log_snapshot(&self, since: Option<u64>) -> LogSnapshot {
+        let buffer = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        let retained = buffer.lines.len();
+        // A clear increments revision too, so a cursor predating it cannot fall
+        // within the retained suffix. Lagging clients receive a fresh snapshot.
+        let delta = since
+            .and_then(|cursor| buffer.revision.checked_sub(cursor))
+            .filter(|&n| n <= retained as u64);
+        let start = retained - delta.unwrap_or(retained as u64) as usize;
+        LogSnapshot {
+            revision: buffer.revision,
+            append: delta.is_some(),
+            retained,
+            lines: (delta != Some(0)).then(|| buffer.lines.range(start..).cloned().collect()),
+        }
     }
     pub fn clear_logs(&self) {
         if let Ok(mut logs) = self.logs.lock() {
@@ -170,17 +303,30 @@ impl MeowCore {
     }
 }
 
+fn read_log_line(reader: &mut impl BufRead, pending: &mut Vec<u8>) -> std::io::Result<usize> {
+    use std::io::Read;
+    pending.clear();
+    let n = reader
+        .by_ref()
+        .take(MAX_LOG_BYTES)
+        .read_until(b'\n', pending)?;
+    if n as u64 == MAX_LOG_BYTES && pending.last() != Some(&b'\n') {
+        reader.skip_until(b'\n')?;
+        pending.extend_from_slice(b" ...");
+    }
+    Ok(n)
+}
+
 fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     stream: &'static str,
     reader: R,
-    logs: Arc<Mutex<VecDeque<String>>>,
+    logs: Arc<Mutex<LogBuffer>>,
 ) {
     thread::spawn(move || {
         let mut reader = BufReader::new(reader);
         let mut pending = Vec::new();
         loop {
-            pending.clear();
-            match reader.read_until(b'\n', &mut pending) {
+            match read_log_line(&mut reader, &mut pending) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     while matches!(pending.last(), Some(b'\n' | b'\r')) {
@@ -188,10 +334,7 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
                     }
                     let line = String::from_utf8_lossy(&pending);
                     if let Ok(mut buffer) = logs.lock() {
-                        buffer.push_back(format!("[{stream}] {line}"));
-                        while buffer.len() > MAX_LOG_LINES {
-                            buffer.pop_front();
-                        }
+                        buffer.push(format!("[{stream}] {line}"));
                     }
                 }
             }
@@ -218,4 +361,46 @@ pub enum Status {
     Stopped,
     Running,
     Error,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_lines_are_bounded_without_losing_the_next_entry() {
+        let input = format!("{}\nnext\n", "x".repeat(100_000));
+        let mut reader = input.as_bytes();
+        let mut line = Vec::new();
+        read_log_line(&mut reader, &mut line).unwrap();
+        assert_eq!(line.len(), MAX_LOG_BYTES as usize + 4);
+        read_log_line(&mut reader, &mut line).unwrap();
+        assert_eq!(line, b"next\n");
+    }
+
+    #[test]
+    fn log_cursor_handles_updates_clear_and_overflow() {
+        let core = MeowCore::new();
+        let push = |line: &str| core.logs.lock().unwrap().push(line.into());
+        push("one");
+        let initial = core.log_snapshot(None);
+        assert_eq!(initial.lines.unwrap(), ["one"]);
+        assert!(core.log_snapshot(Some(initial.revision)).lines.is_none());
+        push("two");
+        let next = core.log_snapshot(Some(initial.revision));
+        assert!(next.append);
+        assert_eq!(next.lines.unwrap(), ["two"]);
+        core.clear_logs();
+        push("three");
+        let reset = core.log_snapshot(Some(next.revision));
+        assert!(!reset.append);
+        assert_eq!(reset.lines.unwrap(), ["three"]);
+        for _ in 0..=MAX_LOG_LINES {
+            push("new");
+        }
+        let stale = core.log_snapshot(Some(reset.revision));
+        assert!(!stale.append);
+        assert_eq!(stale.lines.unwrap().len(), MAX_LOG_LINES);
+        assert_eq!(core.logs().len(), MAX_LOG_LINES);
+    }
 }

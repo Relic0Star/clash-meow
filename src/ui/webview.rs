@@ -4,8 +4,6 @@ use tao::{
     platform::run_return::EventLoopExtRunReturn,
     window::WindowBuilder,
 };
-#[cfg(windows)]
-use wry::WebViewBuilderExtWindows;
 use wry::{WebContext, WebViewBuilder};
 
 #[cfg(windows)]
@@ -25,6 +23,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(windows)]
     let mut tray = tray::Tray::start(event_loop.create_proxy()).ok();
+    #[cfg(windows)]
+    {
+        let events = event_loop.create_proxy();
+        crate::updates::register_exit(move || events.send_event(tray::UserEvent::Quit).is_ok());
+    }
 
     let builder = WindowBuilder::new()
         .with_title("Clash Meow")
@@ -53,6 +56,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             } => {
                 #[cfg(windows)]
                 if tray.as_ref().is_some_and(|t| t.available()) {
+                    let _ = _webview.set_visible(false);
                     window.set_visible(false);
                 } else {
                     // Keep the app reachable when Explorer cannot register a notification icon.
@@ -66,6 +70,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(windows)]
             Event::UserEvent(tray::UserEvent::Show) => {
                 window.set_visible(true);
+                let _ = _webview.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
             }

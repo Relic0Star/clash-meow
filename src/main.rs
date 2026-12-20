@@ -5,12 +5,18 @@ mod app_routing;
 mod args;
 mod config;
 mod core;
+#[cfg(windows)]
+mod installer;
 mod language;
 mod profile_store;
+mod proxy_chain;
+mod subscription;
 mod system_proxy;
 mod tun_state;
 mod ui;
 mod updates;
+#[cfg(windows)]
+mod wintun;
 
 use api::ApiServer;
 use args::Args;
@@ -19,24 +25,32 @@ use config::load_config;
 use std::path::PathBuf;
 use ui::webview;
 
-#[tokio::main]
+// The manager only handles local UI I/O. Meow runs forwarding on its own runtime.
+#[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    #[cfg(windows)]
+    if let Some(target) = args.quit_for_install.as_deref() {
+        std::process::exit(installer::close_for_setup(target));
+    }
+    if !args.headless {
+        updates::cleanup_previous();
+    }
 
     let config_path = resolve_config_path(args.config)?;
     #[cfg(windows)]
     if !args.headless && relaunch_for_saved_tun(&config_path) {
         return Ok(());
     }
-    let mut config = load_config(config_path.to_string_lossy().as_ref())?;
+    let (mut config, existing_yaml) = load_config(&config_path)?;
     language::load(&config_path);
 
     normalize_core_config(&mut config);
     let normalized_yaml = serde_yaml::to_string(&config)?;
-    let existing_yaml = std::fs::read_to_string(&config_path).unwrap_or_default();
     if existing_yaml != normalized_yaml {
-        std::fs::write(&config_path, normalized_yaml)?;
+        profile_store::ProfileStore::write_atomic(&config_path, normalized_yaml.as_bytes())?;
     }
+    drop(existing_yaml);
 
     // 先绑定本实例的管理端口，再打开 WebView。界面通过 /api/core/start 启动内核。
     let api_server = ApiServer::new(
@@ -44,12 +58,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.api_port.unwrap_or(9090),
         config,
         config_path,
+        &normalized_yaml,
     );
+    drop(normalized_yaml);
     let listener =
         tokio::net::TcpListener::bind((api_server.host.as_str(), api_server.port)).await?;
     let shutdown = api_server.clone();
+    #[cfg(windows)]
+    let warming = if !args.headless {
+        let boot = api_server.clone();
+        Some(tokio::spawn(async move { boot.warm_saved_adapter().await }))
+    } else {
+        None
+    };
 
-    println!("Starting Clash Meow API server on 127.0.0.1:9090");
+    println!(
+        "Starting Clash Meow API server on 127.0.0.1:{}",
+        api_server.port
+    );
     let api_task = tokio::spawn(async move {
         if let Err(e) = api_server.run(listener).await {
             eprintln!("API server error: {}", e);
@@ -61,12 +87,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         webview::run()
     };
     api_task.abort();
+    let _ = api_task.await;
+    #[cfg(windows)]
+    if let Some(task) = warming {
+        let _ = task.await;
+    }
+    let managed = system_proxy::status().is_ok_and(|s| s.managed);
     shutdown.shutdown().await?;
+    updates::on_exit(managed)?;
     result
 }
 
 pub(crate) fn normalize_core_config(config: &mut config::Config) {
     // Only a local UI action may enable the adapter. Do not inherit enable from a subscription.
+    config.mode.make_ascii_lowercase();
     config.tun.get_or_insert_with(Default::default).enable = false;
     let controller_conflicts_with_manager = config
         .external_controller

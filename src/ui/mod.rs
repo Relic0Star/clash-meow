@@ -1,5 +1,9 @@
+#[cfg(feature = "legacy-desktop")]
 pub mod builder;
+#[cfg(feature = "legacy-desktop")]
 pub mod components;
+#[cfg(feature = "legacy-desktop")]
 pub mod desktop;
+#[cfg(feature = "legacy-desktop")]
 pub mod theme;
 pub mod webview;

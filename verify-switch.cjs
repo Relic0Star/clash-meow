@@ -1,0 +1,72 @@
+// Compare a packaged build with --baseline, or require live reload by default.
+// Windows, loopback only. The fixture never changes the system proxy or driver.
+'use strict';
+const assert=require('node:assert/strict'),net=require('node:net'),fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const {spawn,execFileSync}=require('node:child_process'),{once}=require('node:events'),sleep=require('node:timers/promises').setTimeout;
+async function free(){
+ const s=net.createServer().listen(0,'127.0.0.1');await once(s,'listening');
+ const p=s.address().port;await new Promise(r=>s.close(r));return p;
+}
+(async()=>{
+ const dir=path.resolve(process.argv[2]||'clash-meow-windows-x64');
+ const mixed=await free(),ctl=await free(),manager=await free(),origin='http://127.0.0.1:'+manager;
+ const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'meow-switch-')),file=path.join(cwd,'config.yaml');
+ const nodes=Array.from({length:180},(_,i)=>'  - {name: N'+i+', type: http, server: 127.0.0.1, port: 1}');
+ const rules=Array.from({length:3000},(_,i)=>'  - DOMAIN,domain'+i+'.invalid,REJECT');
+ const fixture='mixed-port: '+mixed+'\nexternal-controller: 127.0.0.1:'+ctl+'\nsecret: local-fixture\nallow-lan: false\nmode: rule\ntun: {enable: false}\nproxies:\n'+nodes.join('\n')+'\nproxy-groups:\n  - {name: Pick, type: select, proxies: [N1, N2]}\nrules:\n'+rules.join('\n')+'\n  - MATCH,REJECT\n';
+ fs.writeFileSync(file,fixture,{flag:'wx'});
+ const child=spawn(path.join(dir,'clash-meow.exe'),['--headless','--api-port',String(manager),'--config',file],{cwd,stdio:'ignore',windowsHide:true,env:{...process.env,LOCALAPPDATA:cwd}});
+ const pid=()=>Number(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command','(Get-CimInstance Win32_Process -Filter "Name=\'meow.exe\' AND ParentProcessId='+child.pid+'").ProcessId'],{windowsHide:true,encoding:'utf8'}).trim());
+ async function api(route,method='GET',body){
+  const r=await fetch(origin+route,{method,body:body&&JSON.stringify(body),headers:{'content-type':'application/json'},signal:AbortSignal.timeout(40000)});
+  if(!r.ok)throw Error(route+' '+r.status);const text=await r.text();return text?JSON.parse(text):null;
+ }
+ let owned=false;
+ try{
+  for(let n=0;n<80;n++){try{if((await api('/api/clash-info')).mixed_port===mixed){owned=true;break}}catch{}await sleep(100)}
+  assert(owned);await api('/api/core/start','POST');
+  const first=(await api('/api/profiles')).current;
+  const second=(await api('/api/profiles','POST',{name:'Other',content:fixture.replace('name: Pick','name: Other')})).id.id;
+  const before=pid();assert(before>0);
+  const times={profile:[],chain:[]};
+  async function sample(key,fn){
+   const start=performance.now();await fn();times[key].push(+(performance.now()-start).toFixed(1));
+  }
+  for(const id of [second,first,second,first]){
+   await sample('profile',()=>api('/api/profiles/'+id+'/activate','POST'));
+   assert.equal((await api('/api/profiles')).current,id);
+   assert.equal((await api('/api/core/rules')).rules.length,3001);
+   assert((await api('/api/core/proxies')).proxies[id===first?'Pick':'Other']);
+  }
+  // A busy DNS socket rejects a candidate before Meow publishes new routes.
+  // Keep the active core and its adapter instead of restarting on HTTP 503.
+  if(!process.argv.includes('--baseline')){
+   const udp=require('node:dgram').createSocket('udp4');
+   try{
+    udp.bind(0,'127.0.0.1');await once(udp,'listening');
+    const invalid=fixture+'dns:\n  enable: true\n  listen: 127.0.0.1:'+udp.address().port+'\n  nameserver: [1.1.1.1]\n';
+    const bad=(await api('/api/profiles','POST',{name:'DNS conflict',content:invalid})).id.id;
+    await assert.rejects(api('/api/profiles/'+bad+'/activate','POST'),/503/);
+    assert.equal((await api('/api/profiles')).current,first);
+    assert.equal((await api('/api/core/rules')).rules.length,3001);
+   }finally{udp.close()}
+  }
+  const afterProfiles=pid();
+  for(const hops of [['N1','N2'],['N2','N1'],['N0','N1','N2'],null]){
+   await sample('chain',()=>api('/api/proxy-chain','PUT',{enabled:!!hops,hops:hops||['N0','N1','N2']}));
+   assert.equal((await api('/api/proxy-chain')).enabled,!!hops);
+   assert.equal((await api('/api/core/rules')).rules.length,hops?3:3001);
+  }
+  const afterChains=pid();
+  const same=before===afterProfiles&&before===afterChains;
+  console.log('180 nodes, 3000 domain rules, API elapsed ms',times,'same core PID:',same);
+  if(!process.argv.includes('--baseline'))assert(same,'compatible switches restarted the core');
+  assert.equal((await api('/api/core/tun')).enable,false);
+  assert.equal((await api('/v1/config')).tun.enable,false);
+ }finally{
+  if(owned)await api('/api/core/stop','POST').catch(()=>{});
+  if(child.exitCode===null){const exited=once(child,'exit');child.kill();await exited}
+  assert.equal(path.dirname(cwd),path.resolve(os.tmpdir()));assert.match(path.basename(cwd),/^meow-switch-[a-z0-9]+$/i);
+  fs.rmSync(cwd,{recursive:true,force:true,maxRetries:3});
+ }
+})().catch(e=>{console.error(e.stack);process.exitCode=1});

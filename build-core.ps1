@@ -41,7 +41,7 @@ foreach ($key in 'PATH','LIBCLANG_PATH','CARGO_TARGET_DIR','MEOW_VERSION_SUFFIX'
 }
 try {
     $env:MEOW_WINTUN_DLL = (Resolve-Path -LiteralPath $driver).Path
-    $env:MEOW_VERSION_SUFFIX = '-clash.1'
+    $env:MEOW_VERSION_SUFFIX = '-clash.3'
     $env:CARGO_TARGET_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDirectory)
     if (!$env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '6' }
     if (!$env:CMAKE_BUILD_PARALLEL_LEVEL) { $env:CMAKE_BUILD_PARALLEL_LEVEL = $env:CARGO_BUILD_JOBS }
@@ -50,7 +50,7 @@ try {
     $flags = @('--release','--locked','--target',$target)
     if ($Offline) { $flags += '--offline' }
     if ($Test) {
-        & cargo test --manifest-path $proxy --lib @flags 'vless_adapter::' -- --test-threads=1
+        & cargo test --manifest-path $proxy --lib @flags -- 'vless_adapter::' 'group::selector::' 'group::urltest::' 'group::fallback::' --test-threads=1
         if ($LASTEXITCODE) { throw "Meow adapter tests failed ($LASTEXITCODE)" }
     }
     & cargo build --manifest-path $manifest --bin meow @flags

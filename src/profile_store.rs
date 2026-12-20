@@ -16,6 +16,8 @@ pub struct ProfileInfo {
     pub url: Option<String>,
     #[serde(default)]
     pub option: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::subscription::Usage>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -54,7 +56,7 @@ impl ProfileStore {
         serde_json::from_str(&text).map_err(|e| format!("解析配置索引失败：{e}"))
     }
 
-    fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let parent = path.parent().ok_or("目标文件缺少父目录")?;
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
         let stamp = SystemTime::now()
@@ -62,7 +64,10 @@ impl ProfileStore {
             .unwrap_or_default()
             .as_nanos();
         let temp = path.with_extension(format!("tmp-{stamp}"));
-        fs::write(&temp, bytes).map_err(|e| format!("写入临时文件失败：{e}"))?;
+        if let Err(error) = fs::write(&temp, bytes) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("写入临时文件失败：{error}"));
+        }
         if let Err(error) = fs::rename(&temp, path) {
             let _ = fs::remove_file(&temp);
             return Err(format!("原子替换文件失败：{error}"));
@@ -79,31 +84,18 @@ impl ProfileStore {
         Ok(self.read_index()?.profiles)
     }
 
-    pub fn update_source(
+    pub fn patch_metadata(
         &self,
         id: &str,
-        url: Option<String>,
+        name: Option<&str>,
+        url: Option<&str>,
         option: Option<serde_json::Value>,
     ) -> Result<(), String> {
         let mut index = self.read_index()?;
         let profile = index
             .profiles
             .iter_mut()
-            .find(|profile| profile.id == id)
-            .ok_or("找不到指定配置")?;
-        profile.url = url;
-        if let Some(option) = option {
-            profile.option = Some(option);
-        }
-        self.save_index(&index)
-    }
-
-    pub fn update_metadata(&self, id: &str, name: Option<&str>) -> Result<(), String> {
-        let mut index = self.read_index()?;
-        let profile = index
-            .profiles
-            .iter_mut()
-            .find(|profile| profile.id == id)
+            .find(|p| p.id == id)
             .ok_or("找不到指定配置")?;
         if let Some(name) = name {
             let name = name.trim();
@@ -111,6 +103,16 @@ impl ProfileStore {
                 return Err("配置名称不能为空".into());
             }
             profile.name = name.to_owned();
+        }
+        if let Some(url) = url {
+            let url = url.trim();
+            if profile.url.as_deref() != Some(url) {
+                profile.usage = None;
+            }
+            profile.url = (!url.is_empty()).then(|| url.to_owned());
+        }
+        if option.is_some() {
+            profile.option = option;
         }
         self.save_index(&index)
     }
@@ -135,19 +137,8 @@ impl ProfileStore {
         Ok(())
     }
 
-    pub fn import(&self, source: &Path, name: Option<&str>) -> Result<ProfileInfo, String> {
-        let text = fs::read_to_string(source).map_err(|e| format!("读取配置失败：{e}"))?;
-        let config: Config = serde_yaml::from_str(&text).map_err(|e| format!("YAML 无效：{e}"))?;
-        validate_config(&config)?;
-        let fallback = source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("配置");
-        self.create(name.unwrap_or(fallback), &text)
-    }
-
     pub fn create(&self, name: &str, yaml: &str) -> Result<ProfileInfo, String> {
-        self.create_with_source(name, yaml, None, None)
+        self.create_with_source(name, yaml, None, None, None)
     }
 
     pub fn create_with_source(
@@ -156,6 +147,7 @@ impl ProfileStore {
         yaml: &str,
         url: Option<String>,
         option: Option<serde_json::Value>,
+        usage: Option<crate::subscription::Usage>,
     ) -> Result<ProfileInfo, String> {
         let config: Config = serde_yaml::from_str(yaml).map_err(|e| format!("YAML 无效：{e}"))?;
         validate_config(&config)?;
@@ -184,6 +176,7 @@ impl ProfileStore {
             active: index.profiles.is_empty(),
             url,
             option,
+            usage,
         };
         if index.active.is_none() {
             index.active = Some(id);
@@ -196,41 +189,31 @@ impl ProfileStore {
         Ok(info)
     }
 
-    pub fn activate(&self, id: &str) -> Result<(ProfileInfo, Config, String), String> {
-        let mut index = self.read_index()?;
-        let selected = index
+    pub fn read_profile(&self, id: &str) -> Result<(ProfileInfo, Config), String> {
+        let profile = self
+            .read_index()?
             .profiles
-            .iter()
+            .into_iter()
             .find(|p| p.id == id)
-            .cloned()
             .ok_or("找不到指定配置")?;
-        let path = self.root.join("profiles").join(&selected.file);
-        let text = fs::read_to_string(path).map_err(|e| format!("读取配置失败：{e}"))?;
+        let text = fs::read_to_string(self.root.join("profiles").join(&profile.file))
+            .map_err(|e| format!("读取配置失败：{e}"))?;
         let config: Config = serde_yaml::from_str(&text).map_err(|e| format!("YAML 无效：{e}"))?;
         validate_config(&config)?;
+        Ok((profile, config))
+    }
+
+    // Commit the index only after the new runtime has proved ready.
+    pub fn mark_active(&self, id: &str) -> Result<(), String> {
+        let mut index = self.read_index()?;
+        if !index.profiles.iter().any(|p| p.id == id) {
+            return Err("找不到指定配置".into());
+        }
         index.active = Some(id.to_owned());
         for profile in &mut index.profiles {
             profile.active = profile.id == id;
         }
-        self.save_index(&index)?;
-        Ok((selected, config, text))
-    }
-
-    pub fn load_active(&self) -> Result<Option<(ProfileInfo, Config)>, String> {
-        let index = self.read_index()?;
-        let Some(id) = index.active else {
-            return Ok(None);
-        };
-        let profile = index
-            .profiles
-            .iter()
-            .find(|p| p.id == id)
-            .ok_or("活动配置索引损坏")?;
-        let text = fs::read_to_string(self.root.join("profiles").join(&profile.file))
-            .map_err(|e| format!("读取活动配置失败：{e}"))?;
-        let config: Config = serde_yaml::from_str(&text).map_err(|e| format!("YAML 无效：{e}"))?;
-        validate_config(&config)?;
-        Ok(Some((profile.clone(), config)))
+        self.save_index(&index)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
@@ -240,29 +223,64 @@ impl ProfileStore {
             .iter()
             .position(|profile| profile.id == id)
             .ok_or("找不到指定配置")?;
-        let removed = index.profiles.remove(position);
-        let removed_path = self.root.join("profiles").join(&removed.file);
-        if removed_path.exists() {
-            fs::remove_file(&removed_path).map_err(|error| format!("删除配置文件失败：{error}"))?;
+        if index.profiles[position].active || index.active.as_deref() == Some(id) {
+            return Err("请先切换到其他配置再删除当前配置".into());
         }
-        if index.active.as_deref() == Some(id) {
-            index.active = index.profiles.first().map(|profile| profile.id.clone());
-            for profile in &mut index.profiles {
-                profile.active = Some(profile.id.as_str()) == index.active.as_deref();
+        let removed = index.profiles.remove(position);
+        self.save_index(&index)?;
+        let path = self.root.join("profiles").join(&removed.file);
+        if let Err(e) = fs::remove_file(path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                index.profiles.insert(position, removed);
+                self.save_index(&index)?;
+                return Err(format!("删除配置文件失败：{e}"));
             }
         }
+        Ok(())
+    }
+
+    pub fn save_usage(
+        &self,
+        id: &str,
+        expected_url: &str,
+        usage: crate::subscription::Usage,
+    ) -> Result<(), String> {
+        let mut index = self.read_index()?;
+        let entry = index
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == id && p.url.as_deref() == Some(expected_url))
+            .ok_or("订阅来源已更改，请重新更新")?;
+        entry.usage = Some(usage);
         self.save_index(&index)
     }
 
-    pub fn save_profile(&self, id: &str, yaml: &str) -> Result<(), String> {
-        let config: Config = serde_yaml::from_str(yaml).map_err(|e| format!("YAML 无效：{e}"))?;
-        validate_config(&config)?;
-        let index = self.read_index()?;
-        let profile = index
-            .profiles
-            .iter()
-            .find(|p| p.id == id)
-            .ok_or("找不到指定配置")?;
+    pub fn save_download(
+        &self,
+        profile: &ProfileInfo,
+        yaml: &str,
+        usage: crate::subscription::Usage,
+    ) -> Result<(), String> {
+        let file = self.root.join("profiles").join(&profile.file);
+        let old = fs::read(&file).map_err(|e| e.to_string())?;
+        if old != yaml.as_bytes() {
+            Self::write_atomic(&file, yaml.as_bytes())?;
+        }
+        if let Err(error) = self.save_usage(
+            &profile.id,
+            profile.url.as_deref().unwrap_or_default(),
+            usage,
+        ) {
+            if old != yaml.as_bytes() {
+                Self::write_atomic(&file, &old)?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    // The API has already parsed and validated this exact document.
+    pub fn save_validated(&self, profile: &ProfileInfo, yaml: &str) -> Result<(), String> {
         Self::write_atomic(
             &self.root.join("profiles").join(&profile.file),
             yaml.as_bytes(),
@@ -273,6 +291,16 @@ impl ProfileStore {
 pub fn validate_config(config: &Config) -> Result<(), String> {
     if config.port == 0 && config.socks_port == 0 && config.mixed_port.unwrap_or(0) == 0 {
         return Err("至少需要配置一个 HTTP、SOCKS 或 mixed 监听端口".into());
+    }
+    let mut ports = std::collections::HashSet::new();
+    for port in [
+        config.port,
+        config.socks_port,
+        config.mixed_port.unwrap_or(0),
+    ] {
+        if port != 0 && !ports.insert(port) {
+            return Err("本地监听端口不能重复".into());
+        }
     }
     let mode = config.mode.to_ascii_lowercase();
     if !["rule", "global", "direct"].contains(&mode.as_str()) {

@@ -296,6 +296,10 @@ impl Proxy for SelectorGroup {
 impl ProxySelection for SelectorGroup {
     async fn set(&self, name: &str) -> Result<()> {
         if self.select(name) {
+            #[cfg(feature = "vless-vision")]
+            if let Some(proxy) = self.selected_proxy().filter(|p| p.name() == name) {
+                crate::vless_adapter::prepare_selected(proxy.as_ref()).await;
+            }
             Ok(())
         } else {
             Err(MeowError::Proxy("proxy not exist".into()))

@@ -508,7 +508,7 @@ impl DesktopApp {
             )
             .fill(fill)
             .stroke(if selected {
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(78, 147, 224))
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(78, 147, 224))
             } else {
                 egui::Stroke::NONE
             })
@@ -522,7 +522,7 @@ impl DesktopApp {
     fn card(ui: &mut egui::Ui, title: &str, value: &str, accent: egui::Color32) {
         egui::Frame::none()
             .fill(PANEL)
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(45, 67, 96)))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 67, 96)))
             .rounding(egui::Rounding::same(10.0))
             .inner_margin(egui::Margin::symmetric(16.0, 14.0))
             .show(ui, |ui| {
@@ -669,7 +669,7 @@ impl DesktopApp {
         }
         ui.horizontal(|ui| {
             ui.label("策略组");
-            egui::ComboBox::from_id_source("proxy_group")
+            egui::ComboBox::from_id_salt("proxy_group")
                 .selected_text(if self.selected_group.is_empty() {
                     "选择策略组"
                 } else {
@@ -837,7 +837,7 @@ impl DesktopApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("工作模式");
-                    egui::ComboBox::from_id_source("mode")
+                    egui::ComboBox::from_id_salt("mode")
                         .selected_text(&self.mode)
                         .show_ui(ui, |ui| {
                             for mode in ["rule", "global", "direct"] {
@@ -888,7 +888,7 @@ impl eframe::App for DesktopApp {
             .frame(
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(18, 29, 47))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(45, 67, 96)))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 67, 96)))
                     .inner_margin(egui::Margin::symmetric(22.0, 13.0)),
             )
             .show(ctx, |ui| {

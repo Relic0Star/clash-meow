@@ -1,12 +1,12 @@
 use crate::config::Config;
-use crate::ui::components::{Button, Card, Input, Select, Switch, Table};
+use crate::ui::components::{Button, Card, Table};
 
 pub async fn build_ui() -> Result<(), Box<dyn std::error::Error>> {
     // UI 构建逻辑
     Ok(())
 }
 
-pub fn create_config_ui(config: &Config) -> Vec<Card> {
+pub fn create_config_ui(_config: &Config) -> Vec<Card> {
     let mut cards = Vec::new();
 
     // 基本配置卡片

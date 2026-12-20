@@ -2194,6 +2194,7 @@ version = "0.32.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "clap",
  "dashmap",
@@ -2217,6 +2218,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "same-file",
+ "serde",
  "serde-saphyr",
  "serde_json",
  "smol_str",

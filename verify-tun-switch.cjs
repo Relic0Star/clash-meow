@@ -1,0 +1,45 @@
+// Windows Administrator integration test. Dedicated Wintun adapter, no default
+// routes, no DNS interception, no system proxy, no access to user profiles.
+'use strict';
+const fs=require('node:fs'),os=require('node:os'),net=require('node:net'),path=require('node:path'),assert=require('node:assert/strict');
+const {once}=require('node:events'),{spawn,execFileSync}=require('node:child_process'),sleep=require('node:timers/promises').setTimeout;
+async function free(){const s=net.createServer().listen(0,'127.0.0.1');await once(s,'listening');const p=s.address().port;await new Promise(r=>s.close(r));return p}
+(async()=>{
+ const dir=path.resolve(process.argv[2]||'clash-meow-windows-x64');
+ const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'meow-isolated-tun-'));
+ const mixed=await free(),controller=await free(),manager=await free(),file=path.join(cwd,'config.yaml');
+ const name='MeowTest'+process.pid;
+ const fixture='mixed-port: '+mixed+'\nexternal-controller: 127.0.0.1:'+controller+'\nmode: rule\nallow-lan: false\ntun:\n  enable: false\n  device: '+name+'\n  auto-route: false\n  auto-detect-interface: false\n  dns-hijack: []\n  inet4-address: 198.19.232.1/30\nproxies: []\nproxy-groups: []\nrules: ["MATCH,REJECT"]\n';
+ const other=fixture+'dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.19.232.1/24\n  nameserver: [1.1.1.1]\n';
+ fs.writeFileSync(file,fixture);
+ const child=spawn(path.join(dir,'clash-meow.exe'),['--headless','--api-port',String(manager),'--config',file],{cwd,stdio:'ignore',windowsHide:true,env:{...process.env,LOCALAPPDATA:cwd}});
+ const api=async(route,method='GET',body)=>{
+  const r=await fetch('http://127.0.0.1:'+manager+'/api/'+route,{method,body:body&&JSON.stringify(body),headers:{'content-type':'application/json'},signal:AbortSignal.timeout(55000)});
+  if(!r.ok)throw Error(route+' '+r.status+' '+(await r.text()).slice(0,200));return r.json()
+ };
+ let owned=false;
+ try{
+  for(let i=0;i<80;i++){try{if((await api('clash-info')).mixed_port===mixed){owned=true;break}}catch{}await sleep(100)}
+  assert(owned);await api('core/start','POST');assert((await api('core/tun')).admin);
+  const initial=(await api('profiles')).current,second=(await api('profiles','POST',{name:'Fake',content:other})).id.id;
+  const toggle=async enable=>{const t=performance.now();assert.equal((await api('core/tun','PUT',{enable})).enable,enable);return +(performance.now()-t).toFixed(1)};
+  const cold=await toggle(true),switches=[];
+  for(const id of [second,initial,second,initial]){
+   const t=performance.now();await api('profiles/'+id+'/activate','POST');switches.push(+(performance.now()-t).toFixed(1));
+   assert.equal((await api('core/tun')).enable,true);assert.equal((await api('profiles')).current,id);
+  }
+  const off=await toggle(false),warm=await toggle(true);await toggle(false);
+  console.log({cold,switches,off,warm});
+  const status=execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"(Get-NetAdapter -IncludeHidden -Name '"+name+"' -ErrorAction SilentlyContinue).Status;exit 0"],{encoding:'utf8',windowsHide:true}).trim();
+  console.log('Inactive adapter:',status||'removed');assert(!status||status==='Disconnected'||status==='Disabled');
+  if(!process.argv.includes('--baseline')){assert(warm<1000,'adapter was recreated');assert(Math.max(...switches)<1300,'slow profile reload')}
+ }catch(e){
+  if(owned)console.log((await api('logs')).logs.filter(l=>/TUN|Wintun|adapter|error/i.test(l)).slice(-9).map(l=>l.slice(-190)));
+  throw e;
+ }finally{
+  if(owned)await api('core/stop','POST').catch(()=>{});
+  if(child.exitCode===null){const end=once(child,'exit');child.kill();await end}
+  assert.equal(path.dirname(cwd),path.resolve(os.tmpdir()));assert.match(path.basename(cwd),/^meow-isolated-tun-[a-z0-9]+$/i);
+  fs.rmSync(cwd,{recursive:true,force:true,maxRetries:3});
+ }
+})().catch(e=>{console.error(e.message);process.exitCode=1});

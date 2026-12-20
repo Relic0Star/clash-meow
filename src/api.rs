@@ -1,3 +1,5 @@
+mod live_reload;
+mod regions;
 use crate::core::meow_core::{MeowCore, Status};
 use crate::normalize_core_config;
 use crate::profile_store::ProfileStore;
@@ -13,7 +15,6 @@ use axum::{
 };
 use serde::Deserialize;
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::RwLock as TokioRwLock;
 use tokio::sync::RwLock;
 
 const EMBEDDED_FRONTEND: &str = include_str!("../frontend/index.html");
@@ -21,6 +22,7 @@ const EMBEDDED_TAURI_BRIDGE: &str = include_str!("../frontend/tauri-bridge.js");
 
 #[derive(Clone)]
 pub struct ApiServer {
+    regions: Arc<std::sync::Mutex<regions::Cache>>,
     tun: Arc<crate::tun_state::TunState>,
     config_change: Arc<tokio::sync::Mutex<()>>,
     pub host: String,
@@ -29,11 +31,16 @@ pub struct ApiServer {
     pub config_path: PathBuf,
     pub profiles: ProfileStore,
     pub meow: Arc<tokio::sync::Mutex<MeowCore>>,
-    pub subscription_client: Arc<TokioRwLock<reqwest::Client>>,
 }
 
 impl ApiServer {
-    pub fn new(host: &str, port: u16, config: crate::config::Config, config_path: PathBuf) -> Self {
+    pub fn new(
+        host: &str,
+        port: u16,
+        config: crate::config::Config,
+        config_path: PathBuf,
+        initial_yaml: &str,
+    ) -> Self {
         let profiles = ProfileStore::new(
             config_path
                 .parent()
@@ -45,11 +52,10 @@ impl ApiServer {
             .map(|items| items.is_empty())
             .unwrap_or(false)
         {
-            if let Ok(yaml) = serde_yaml::to_string(&config) {
-                let _ = profiles.create("默认配置", &yaml);
-            }
+            let _ = profiles.create("默认配置", initial_yaml);
         }
         Self {
+            regions: Default::default(),
             tun: Arc::new(crate::tun_state::TunState::load(&config_path)),
             config_change: Arc::new(tokio::sync::Mutex::new(())),
             host: host.to_string(),
@@ -58,46 +64,56 @@ impl ApiServer {
             config_path,
             profiles,
             meow: Arc::new(tokio::sync::Mutex::new(MeowCore::new())),
-            subscription_client: Arc::new(TokioRwLock::new(
-                reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(30))
-                    .build()
-                    .unwrap_or_default(),
-            )),
         }
     }
 
-    fn app_state(&self) -> Result<AppState> {
-        Ok(AppState {
+    fn app_state(&self) -> AppState {
+        AppState {
+            regions: self.regions.clone(),
             tun: Arc::clone(&self.tun),
             config_change: Arc::clone(&self.config_change),
             config: Arc::clone(&self.config),
             config_path: self.config_path.clone(),
             profiles: self.profiles.clone(),
             meow: self.meow.clone(),
-            subscription_client: self.subscription_client.clone(),
-            // Local controller traffic must not go through the system proxy (possibly Meow itself).
-            controller_client: reqwest::Client::builder()
-                .no_proxy()
-                // Restarts replace the server at the same address. Never reuse its old sockets.
-                .pool_max_idle_per_host(0)
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(4))
-                .build()?,
-        })
+        }
+    }
+
+    #[cfg(windows)]
+    pub async fn warm_saved_adapter(&self) {
+        // Previously enabled desktop instances can overlap driver setup with WebView startup.
+        if !elevated() || !self.tun.previously_used() {
+            return;
+        }
+        let config = self.config.read().await;
+        let Some(tun) = config.tun.as_ref() else {
+            return;
+        };
+        if config.core_path.is_some() {
+            return;
+        }
+        let device = tun.device.clone();
+        drop(config);
+        if let Ok(exe) = std::env::current_exe() {
+            self.tun
+                .adapter
+                .ensure(device, exe.with_file_name("wintun.dll"))
+                .await;
+        }
     }
 
     pub async fn shutdown(&self) -> Result<()> {
         let _guard = self.config_change.lock().await;
         let _ = crate::system_proxy::disable();
-        if let Ok(state) = self.app_state() {
-            let _ = suspend_tun(&state).await;
-        }
-        self.meow.lock().await.stop().await
+        let _ = suspend_tun(&self.app_state()).await;
+        let stopped = self.meow.lock().await.stop().await;
+        #[cfg(windows)]
+        self.tun.adapter.release().await;
+        stopped
     }
 
     pub async fn run(&self, listener: tokio::net::TcpListener) -> Result<()> {
-        let state = self.app_state()?;
+        let state = self.app_state();
         let frontend_root = std::env::current_exe()?
             .parent()
             .ok_or_else(|| anyhow::anyhow!("executable has no parent directory"))?
@@ -110,6 +126,37 @@ impl ApiServer {
                     (
                         [(axum::http::header::CONTENT_TYPE, "image/x-icon")],
                         include_bytes!("../icon.ico").as_slice(),
+                    )
+                }),
+            )
+            // Embedded assets keep the existing updater file list compatible.
+            .route(
+                "/regions.js",
+                get(|| async {
+                    (
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            "text/javascript; charset=utf-8",
+                        )],
+                        concat!(
+                            "/* ",
+                            include_str!("../frontend/LICENSE.flag-icons.txt"),
+                            " */\n",
+                            "((codes)=>{\n",
+                            include_str!("../frontend/regions.js"),
+                            "\n})(",
+                            include_str!("../frontend/flag-codes.json"),
+                            ");"
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/flags.webp",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "image/webp")],
+                        include_bytes!("../frontend/flags.webp").as_slice(),
                     )
                 }),
             )
@@ -128,6 +175,19 @@ impl ApiServer {
             .route(
                 "/api/updates/open",
                 axum::routing::post(crate::updates::open_release),
+            )
+            .route(
+                "/api/updates/repository",
+                axum::routing::post(crate::updates::open_repo),
+            )
+            .route(
+                "/api/updates/download",
+                axum::routing::post(crate::updates::download),
+            )
+            .route("/api/updates/status", get(crate::updates::status))
+            .route(
+                "/api/updates/install",
+                axum::routing::post(crate::updates::install),
             )
             .route("/version", get(core_version))
             .route("/proxies", get(core_proxies))
@@ -155,6 +215,10 @@ impl ApiServer {
             )
             .route("/api/profiles/:id/content", get(get_profile_content))
             .route(
+                "/api/profiles/:id/usage",
+                axum::routing::post(refresh_usage),
+            )
+            .route(
                 "/api/profiles/:id/update",
                 axum::routing::post(update_profile),
             )
@@ -170,8 +234,15 @@ impl ApiServer {
                 "/api/app-routing",
                 get(get_app_routing).put(update_app_routing),
             )
+            .route(
+                "/api/proxy-chain",
+                get(get_proxy_chain).put(update_proxy_chain),
+            )
             .route("/api/running-apps", get(running_apps))
             .route("/api/state", get(get_state))
+            .route("/api/ui/runtime", get(ui_runtime))
+            .route("/api/ui/connections", get(ui_connections))
+            .route("/api/ui/settings", get(ui_settings).patch(patch_settings))
             .route("/api/core/start", axum::routing::post(start_core))
             .route("/api/core/stop", axum::routing::post(stop_core))
             .route("/api/core/reload", axum::routing::post(reload_core))
@@ -199,6 +270,7 @@ impl ApiServer {
                     .post(enable_system_proxy)
                     .delete(disable_system_proxy),
             )
+            .layer(axum::middleware::from_fn(finish_config_writes))
             .with_state(state);
         axum::serve(listener, app).await?;
         Ok(())
@@ -207,14 +279,34 @@ impl ApiServer {
 
 #[derive(Clone)]
 struct AppState {
+    regions: Arc<std::sync::Mutex<regions::Cache>>,
     tun: Arc<crate::tun_state::TunState>,
     config_change: Arc<tokio::sync::Mutex<()>>,
-    controller_client: reqwest::Client,
     config: Arc<RwLock<crate::config::Config>>,
     config_path: PathBuf,
     profiles: ProfileStore,
     meow: Arc<tokio::sync::Mutex<MeowCore>>,
-    subscription_client: Arc<TokioRwLock<reqwest::Client>>,
+}
+
+// Keep the configuration lock and rollback alive if the UI closes or reloads
+// after a mutation has started. Read-only traffic stays on the requesting task.
+async fn finish_config_writes(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    if request.method() != axum::http::Method::GET
+        && (path.starts_with("/api/profiles/")
+            || matches!(
+                path,
+                "/api/ui/settings" | "/v1/config" | "/api/app-routing" | "/api/core/reload"
+            ))
+    {
+        return tokio::spawn(next.run(request))
+            .await
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    next.run(request).await
 }
 
 async fn set_language(
@@ -388,6 +480,9 @@ async fn launch_core(state: &AppState, restart: bool) -> Result<Json<serde_json:
     let guard = Arc::clone(&state.config_change).lock_owned().await;
     let cold = state.meow.lock().await.status() != Status::Running;
     let result = launch_core_locked(state, restart).await?;
+    if cold && crate::updates::resume_proxy() {
+        let _ = enable_system_proxy(State(state.clone())).await;
+    }
     if cold && state.tun.snapshot().saved {
         // Enable after the controller is ready, independently of the first WebView paint.
         let state = state.clone();
@@ -405,14 +500,20 @@ async fn launch_core_locked(
     state: &AppState,
     restart: bool,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let proxy = restart
-        && crate::system_proxy::status()
-            .map_err(internal_error)?
-            .managed;
-    if proxy {
-        disable_system_proxy().await?;
-    }
+    // A restart uses the same listener. Keep the Windows proxy pointing at
+    // that port so clients cannot briefly use the old route between hops.
     let resume = restart && suspend_tun(state).await?;
+    start_and_verify(state, restart).await?;
+    if resume {
+        set_tun(state, true).await?;
+    }
+    Ok(Json(serde_json::json!({
+        "status":"running", "core":"meow-rs", "healthy":true, "reloaded":restart
+    })))
+}
+
+// The caller owns config_change and has already suspended TUN on the old controller.
+async fn start_and_verify(state: &AppState, restart: bool) -> Result<(), ApiError> {
     {
         let config = state.config.read().await;
         let mut core = state.meow.lock().await;
@@ -424,15 +525,7 @@ async fn launch_core_locked(
             .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
     }
     wait_for_controller(state).await?;
-    if proxy {
-        enable_system_proxy(State(state.clone())).await?;
-    }
-    if resume {
-        set_tun(state, true).await?;
-    }
-    Ok(Json(serde_json::json!({
-        "status":"running", "core":"meow-rs", "healthy":true, "reloaded":restart
-    })))
+    verify_proxy_chain(state).await
 }
 
 // A live process can still be loading rules and geodata. Keep stop and log requests responsive.
@@ -466,7 +559,11 @@ async fn core_health(state: &AppState) -> (&'static str, bool, Option<String>) {
         Err((_, message)) => return ("error", false, Some(message)),
     };
     match request.timeout(Duration::from_millis(750)).send().await {
-        Ok(response) if response.status().is_success() => ("running", true, None),
+        Ok(response) if response.status().is_success() => {
+            // Consume the small version body so idle polls can reuse the connection.
+            let _ = response.bytes().await;
+            ("running", true, None)
+        }
         Ok(response) => (
             "error",
             false,
@@ -493,8 +590,12 @@ async fn stop_core(
         .await
         .stop()
         .await
-        .map(|_| Json(serde_json::json!({"status":"stopped","core":"meow-rs","healthy":false})))
-        .map_err(internal_error)
+        .map_err(internal_error)?;
+    #[cfg(windows)]
+    state.tun.adapter.release().await;
+    Ok(Json(
+        serde_json::json!({"status":"stopped","core":"meow-rs","healthy":false}),
+    ))
 }
 
 #[cfg(windows)]
@@ -536,19 +637,32 @@ async fn tun_status(State(state): State<AppState>) -> Result<Json<serde_json::Va
 #[derive(Deserialize)]
 struct TunToggle {
     enable: bool,
+    #[serde(default)]
+    background: bool,
 }
 
 async fn toggle_tun(
     State(state): State<AppState>,
     Json(toggle): Json<TunToggle>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // A page refresh must not abandon an in-flight driver operation or its preference write.
-    tokio::spawn(async move {
-        let _guard = state.config_change.lock().await;
-        let target = toggle.enable;
-        let running = state.meow.lock().await.status() == Status::Running;
-        let current = running && tun_enabled(&state).await?;
-        state.tun.begin(target);
+    // Keep the original synchronous API for callers that need the final result.
+    // WebView gets a pending response before the Windows driver starts work.
+    let guard = if toggle.background {
+        state
+            .config_change
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| (StatusCode::CONFLICT, "正在应用配置，请稍后再操作".into()))?
+    } else {
+        state.config_change.clone().lock_owned().await
+    };
+    let target = toggle.enable;
+    let running = state.meow.lock().await.status() == Status::Running;
+    let current = running && tun_enabled(&state).await?;
+    state.tun.begin(target);
+    let pending = (toggle.background && current != target).then(|| tun_response(&state, current));
+    let task = tokio::spawn(async move {
+        let _guard = guard;
         let result = async {
             if current != target {
                 set_tun(&state, target).await?;
@@ -565,9 +679,11 @@ async fn toggle_tun(
             .finish(result.as_ref().err().map(|(_, e)| e.clone()));
         result?;
         Ok(tun_response(&state, target))
-    })
-    .await
-    .map_err(internal_error)?
+    });
+    if let Some(response) = pending {
+        return Ok(response);
+    }
+    task.await.map_err(internal_error)?
 }
 
 async fn suspend_tun(state: &AppState) -> Result<bool, ApiError> {
@@ -589,11 +705,6 @@ async fn set_tun(state: &AppState, enable: bool) -> Result<(), ApiError> {
     }
     let mut tun = state.config.read().await.tun.clone().unwrap_or_default();
     tun.enable = enable;
-    #[cfg(windows)]
-    if enable {
-        let config = state.config.read().await;
-        crate::tun_state::choose_address(&mut tun, config.dns.as_ref());
-    }
     let request = controller_request(state, reqwest::Method::PATCH, "/configs").await?;
     {
         let mut core = state.meow.lock().await;
@@ -610,6 +721,19 @@ async fn set_tun(state: &AppState, enable: bool) -> Result<(), ApiError> {
                 "meow.exe 旁缺少 wintun.dll，请重新解压完整发布包。".into(),
             ));
         }
+    }
+    #[cfg(windows)]
+    if enable {
+        let dll = state
+            .meow
+            .lock()
+            .await
+            .path()
+            .ok_or_else(|| internal_error("Meow 内核未运行"))?
+            .with_file_name("wintun.dll");
+        let owned = state.tun.adapter.ensure(tun.device.clone(), dll).await;
+        let config = state.config.read().await;
+        crate::tun_state::choose_address(&mut tun, config.dns.as_ref(), owned);
     }
     // config_change protects lifecycle operations. Release the process lock before
     // waiting for Wintun so that /state, /logs and /proxies remain responsive.
@@ -640,11 +764,149 @@ async fn clear_logs(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({"status":"success"}))
 }
 
-async fn get_state(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let (status, healthy, error) = core_health(&state).await;
-    if status == "error" && state.meow.lock().await.status() == Status::Error {
-        let _ = crate::system_proxy::disable();
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Overview {
+    download_total: u64,
+    upload_total: u64,
+    // Count entries without allocating strings or maps for hosts, rules and processes.
+    #[serde(alias = "connections", deserialize_with = "count_connections")]
+    connection_count: usize,
+}
+
+fn count_connections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    struct Count;
+    impl<'de> serde::de::Visitor<'de> for Count {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("the active connection count or a legacy list")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, count: u64) -> Result<usize, E> {
+            usize::try_from(count).map_err(E::custom)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+            let mut count = 0;
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                count += 1;
+            }
+            Ok(count)
+        }
     }
+    d.deserialize_any(Count)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RuntimeQuery {
+    overview: bool,
+    logs: bool,
+    since: Option<u64>,
+}
+
+// Negotiate the compact view on the regular authenticated controller. Older
+// Meow builds ignore the header and return a normal version response.
+async fn desktop_snapshot(
+    state: &AppState,
+    list: bool,
+    revision: Option<&str>,
+) -> Result<axum::body::Bytes, ApiError> {
+    let mut request = controller_request(state, reqwest::Method::GET, "/version")
+        .await?
+        .header(
+            "x-meow-snapshot",
+            if list { "connections" } else { "summary" },
+        );
+    if let Some(cursor) =
+        revision.filter(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        request = request.header("x-meow-revision", cursor);
+    }
+    let response = request.send().await.map_err(internal_error)?;
+    if !response.status().is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("Meow 控制器返回 {}", response.status()),
+        ));
+    }
+    if response
+        .headers()
+        .get("x-meow-snapshot")
+        .is_some_and(|value| value == "1")
+    {
+        return response.bytes().await.map_err(internal_error);
+    }
+    controller_bytes(state, "/connections").await
+}
+
+#[derive(Deserialize)]
+struct ConnectionQuery {
+    revision: Option<String>,
+}
+
+async fn ui_connections(
+    State(state): State<AppState>,
+    Query(query): Query<ConnectionQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    let body = desktop_snapshot(&state, true, query.revision.as_deref()).await?;
+    snapshot_response(body)
+}
+
+// Keep /api/state compatible for existing clients. The UI only needs the current page's data.
+async fn ui_runtime(
+    State(state): State<AppState>,
+    Query(query): Query<RuntimeQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let overview = if query.overview {
+        match desktop_snapshot(&state, false, None).await {
+            Ok(bytes) => serde_json::from_slice::<Overview>(&bytes).ok(),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    // A successful authenticated snapshot already establishes controller readiness.
+    let (status, healthy, error) = if overview.is_some() {
+        ("running", true, None)
+    } else {
+        checked_health(&state).await
+    };
+    let mut result = serde_json::json!({
+        "core": status, "healthy": healthy, "error": error, "admin": elevated(),
+    });
+    if query.overview {
+        result["traffic"] = serde_json::json!(overview);
+        result["proxy"] = serde_json::json!(crate::system_proxy::status().map_err(internal_error)?);
+    }
+    if query.logs {
+        let snapshot = state.meow.lock().await.log_snapshot(query.since);
+        result["revision"] = snapshot.revision.into();
+        if let Some(lines) = snapshot.lines {
+            result["append"] = snapshot.append.into();
+            result["retained"] = snapshot.retained.into();
+            result["logs"] = serde_json::Value::Array(lines.into_iter().map(Into::into).collect());
+        }
+    }
+    Ok(Json(result))
+}
+
+async fn checked_health(state: &AppState) -> (&'static str, bool, Option<String>) {
+    let health = core_health(state).await;
+    if health.0 == "error" {
+        // A transient failed candidate must not release the active proxy lease during rollback.
+        if let Ok(_guard) = state.config_change.try_lock() {
+            if state.meow.lock().await.status() == Status::Error {
+                let _ = crate::system_proxy::disable();
+            }
+        }
+    }
+    health
+}
+
+async fn get_state(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let (status, healthy, error) = checked_health(&state).await;
     let config = state.config.read().await;
     let core_guard = state.meow.lock().await;
     let core_path = config
@@ -678,7 +940,8 @@ async fn list_profiles(
                 "url": profile.url,
                 "file": profile.file,
                 "selected": [],
-                "updated": null,
+                "usage": profile.usage,
+                "updated": profile.usage.as_ref().map(|s|s.checked),
                 "option": profile.option.clone().unwrap_or_else(|| serde_json::json!({
                     "merge": null,
                     "script": null,
@@ -719,7 +982,11 @@ async fn delete_profile(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    state.profiles.delete(&id).map_err(internal_error)?;
+    let _guard = state.config_change.lock().await;
+    state
+        .profiles
+        .delete(&id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -747,58 +1014,17 @@ async fn patch_profile(
             ));
         }
     }
-    let source_changed = payload.url.is_some() || payload.option.is_some();
-    let active = state
+    let _guard = state.config_change.lock().await;
+    // Metadata changes never replace the local YAML or restart a working core.
+    state
         .profiles
-        .list()
-        .map_err(internal_error)?
-        .into_iter()
-        .find(|profile| profile.id == id)
-        .map(|profile| profile.active)
-        .ok_or((StatusCode::NOT_FOUND, "找不到指定配置".into()))?;
-    if let Some(name) = payload.name.as_deref() {
-        state
-            .profiles
-            .update_metadata(&id, Some(name))
-            .map_err(internal_error)?;
-    }
-    if payload.url.is_some() || payload.option.is_some() {
-        let current = state
-            .profiles
-            .list()
-            .map_err(internal_error)?
-            .into_iter()
-            .find(|profile| profile.id == id)
-            .ok_or((StatusCode::NOT_FOUND, "找不到指定配置".into()))?;
-        let url = match payload.url {
-            Some(url) => {
-                let url = url.trim().to_owned();
-                (!url.is_empty()).then_some(url)
-            }
-            None => current.url,
-        };
-        let option = payload.option.or(current.option);
-        state
-            .profiles
-            .update_source(&id, url, option)
-            .map_err(internal_error)?;
-    }
-    if active && source_changed {
-        let profile = state
-            .profiles
-            .list()
-            .map_err(internal_error)?
-            .into_iter()
-            .find(|profile| profile.id == id)
-            .ok_or((StatusCode::NOT_FOUND, "找不到指定配置".into()))?;
-        let config = serde_yaml::from_str::<crate::config::Config>(
-            &tokio::fs::read_to_string(state.profiles.root().join("profiles").join(&profile.file))
-                .await
-                .map_err(internal_error)?,
+        .patch_metadata(
+            &id,
+            payload.name.as_deref(),
+            payload.url.as_deref(),
+            payload.option,
         )
         .map_err(internal_error)?;
-        apply_config(&state, config, ConfigSource::Profile).await?;
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -812,11 +1038,56 @@ async fn reorder_profiles(
     State(state): State<AppState>,
     Json(payload): Json<ReorderProfiles>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let _guard = state.config_change.lock().await;
     state
         .profiles
         .reorder(&payload.active_id, &payload.over_id)
         .map_err(internal_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn refresh_usage(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(()): Json<()>,
+) -> Result<Json<crate::subscription::Usage>, ApiError> {
+    let profile = state
+        .profiles
+        .list()
+        .map_err(internal_error)?
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or((StatusCode::NOT_FOUND, "找不到指定配置".into()))?;
+    let url = profile.url.ok_or((
+        StatusCode::BAD_REQUEST,
+        "此配置未保存订阅链接，无法更新".into(),
+    ))?;
+    let response = fetch_subscription(&state, &url, profile.option.as_ref()).await?;
+    if !response.status().is_success() {
+        return Err((StatusCode::BAD_GATEWAY, "无法获取订阅信息".into()));
+    }
+    let usage = crate::subscription::Usage::from_headers(response.headers(), &url);
+    drop(response);
+    let _guard = state.config_change.lock().await;
+    let current = state
+        .profiles
+        .list()
+        .map_err(internal_error)?
+        .into_iter()
+        .find(|p| p.id == id && p.url.as_deref() == Some(&url))
+        .ok_or((StatusCode::CONFLICT, "订阅来源已更改，请重新更新".into()))?;
+    // A concurrent full update owns its newer snapshot.
+    if let Some(newer) = current
+        .usage
+        .filter(|info| Some(info.checked) != profile.usage.as_ref().map(|s| s.checked))
+    {
+        return Ok(Json(newer));
+    }
+    state
+        .profiles
+        .save_usage(&id, &url, usage.clone())
+        .map_err(internal_error)?;
+    Ok(Json(usage))
 }
 
 async fn update_profile(
@@ -835,11 +1106,20 @@ async fn update_profile(
         StatusCode::BAD_REQUEST,
         "此配置未保存订阅链接，无法更新".into(),
     ))?;
-    let option = payload
-        .get("option")
-        .filter(|value| !value.is_null())
-        .or(profile.option.as_ref());
-    let text = fetch_subscription(&state, &url, option).await?;
+    let mut options = profile
+        .option
+        .clone()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(overrides) = payload.get("option").and_then(serde_json::Value::as_object) {
+        if let Some(saved) = options.as_object_mut() {
+            saved.extend(overrides.clone());
+        } else {
+            options = serde_json::Value::Object(overrides.clone());
+        }
+    }
+    let response = fetch_subscription(&state, &url, Some(&options)).await?;
+    let usage = crate::subscription::Usage::from_headers(response.headers(), &url);
+    let text = parse_subscription_response(response).await?;
     let config: crate::config::Config = serde_yaml::from_str(&text).map_err(|error| {
         (
             StatusCode::BAD_REQUEST,
@@ -848,16 +1128,34 @@ async fn update_profile(
     })?;
     crate::profile_store::validate_config(&config)
         .map_err(|error| (StatusCode::BAD_REQUEST, format!("订阅配置无效：{error}")))?;
-    state
+    let _guard = state.config_change.lock().await;
+    let current = state
         .profiles
-        .save_profile(&id, &text)
-        .map_err(internal_error)?;
-    state
-        .profiles
-        .update_source(&id, Some(url), option.cloned())
-        .map_err(internal_error)?;
-    if profile.active {
-        apply_config(&state, config, ConfigSource::Profile).await?;
+        .list()
+        .map_err(internal_error)?
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or((StatusCode::NOT_FOUND, "找不到指定配置".into()))?;
+    if current.url.as_deref() != Some(url.as_str()) {
+        return Err((StatusCode::CONFLICT, "订阅来源已更改，请重新更新".into()));
+    }
+    // Per-request network overrides must not replace the saved subscription options.
+    let unchanged = std::fs::read(state.profiles.root().join("profiles").join(&current.file))
+        .is_ok_and(|saved| saved == text.as_bytes());
+    if unchanged {
+        state
+            .profiles
+            .save_usage(&id, &url, usage)
+            .map_err(internal_error)?;
+        return Ok(Json(
+            serde_json::json!({"status":"success","id":id,"reloaded":false}),
+        ));
+    }
+    let save = || state.profiles.save_download(&current, &text, usage);
+    if current.active {
+        apply_with_commit(&state, config, ConfigSource::Profile, save).await?;
+    } else {
+        save().map_err(internal_error)?;
     }
     Ok(Json(serde_json::json!({"status":"success","id":id})))
 }
@@ -879,6 +1177,7 @@ async fn save_profile_content(
         .map_err(|error| (StatusCode::BAD_REQUEST, format!("配置无效: {error}")))?;
     crate::profile_store::validate_config(&config)
         .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    let _guard = state.config_change.lock().await;
     let profiles = state.profiles.list().map_err(internal_error)?;
     let profile = if let Some(id) = payload.uid.or(payload.id) {
         profiles.into_iter().find(|profile| profile.id == id)
@@ -891,12 +1190,11 @@ async fn save_profile_content(
         profiles.into_iter().nth(index)
     }
     .ok_or((StatusCode::NOT_FOUND, "profile not found".into()))?;
-    state
-        .profiles
-        .save_profile(&profile.id, &file_data)
-        .map_err(internal_error)?;
+    let save = || state.profiles.save_validated(&profile, &file_data);
     if profile.active {
-        apply_config(&state, config, ConfigSource::Profile).await?;
+        apply_with_commit(&state, config, ConfigSource::Profile, save).await?;
+    } else {
+        save().map_err(internal_error)?;
     }
     Ok(Json(serde_json::json!({"status":"valid","errors":[]})))
 }
@@ -916,7 +1214,7 @@ async fn fetch_subscription(
     state: &AppState,
     url: &str,
     option: Option<&serde_json::Value>,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<reqwest::Response, (StatusCode, String)> {
     if option
         .and_then(|value| value.get("with_proxy"))
         .and_then(serde_json::Value::as_bool)
@@ -960,7 +1258,7 @@ async fn fetch_subscription(
                     format!("代理订阅请求失败：{error}"),
                 )
             })?;
-        return parse_subscription_response(response).await;
+        return Ok(response);
     }
     let timeout_seconds = option
         .and_then(|value| value.get("timeout_seconds"))
@@ -981,10 +1279,11 @@ async fn fetch_subscription(
         .and_then(serde_json::Value::as_bool)
         == Some(true)
     {
-        let config = state.config.read().await.clone();
+        let config = state.config.read().await;
         Some(
             config
                 .mixed_port
+                .filter(|p| *p > 0)
                 .or((config.port > 0).then_some(config.port))
                 .unwrap_or(7890),
         )
@@ -997,9 +1296,7 @@ async fn fetch_subscription(
         .unwrap_or("clash-verge/v2.6.1");
     let direct = subscription_request(&client, url, user_agent).await;
     match direct {
-        Ok(response) if response.status().is_success() || self_proxy_port.is_none() => {
-            parse_subscription_response(response).await
-        }
+        Ok(response) if response.status().is_success() || self_proxy_port.is_none() => Ok(response),
         Err(error) if self_proxy_port.is_none() => {
             Err((StatusCode::BAD_GATEWAY, format!("订阅请求失败：{error}")))
         }
@@ -1014,7 +1311,7 @@ async fn fetch_subscription(
                 .build()
                 .map_err(internal_error)?;
             match subscription_request(&proxy_client, url, user_agent).await {
-                Ok(response) => parse_subscription_response(response).await,
+                Ok(response) => Ok(response),
                 Err(proxy_error) => {
                     let direct_message = direct_result
                         .err()
@@ -1100,10 +1397,16 @@ async fn import_profile(
     State(state): State<AppState>,
     Json(payload): Json<ImportProfile>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let text = if let Some(content) = payload.content.clone().or(payload.file_data.clone()) {
+    let mut usage = None;
+    let text = if let Some(content) = payload.content.or(payload.file_data) {
         content
     } else if let Some(url) = payload.url.as_deref() {
-        fetch_subscription(&state, url, payload.option.as_ref()).await?
+        let response = fetch_subscription(&state, url, payload.option.as_ref()).await?;
+        usage = Some(crate::subscription::Usage::from_headers(
+            response.headers(),
+            url,
+        ));
+        parse_subscription_response(response).await?
     } else if let Some(path) = payload.path {
         tokio::fs::read_to_string(path)
             .await
@@ -1127,9 +1430,16 @@ async fn import_profile(
         .url
         .as_deref()
         .filter(|url| url.starts_with("http://") || url.starts_with("https://"));
+    let _guard = state.config_change.lock().await;
     let id = state
         .profiles
-        .create_with_source(&name, &text, source_url.map(str::to_owned), payload.option)
+        .create_with_source(
+            &name,
+            &text,
+            source_url.map(str::to_owned),
+            payload.option,
+            usage,
+        )
         .map_err(internal_error)?;
     Ok(Json(
         serde_json::json!({"status":"success","id":id,"name":name}),
@@ -1140,10 +1450,107 @@ async fn activate_profile(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let (profile, config, _) = state.profiles.activate(&id).map_err(internal_error)?;
-    let was_running = apply_config(&state, config, ConfigSource::Profile).await?;
+    let _guard = state.config_change.lock().await;
+    if crate::proxy_chain::Chain::load(&state.config_path)
+        .map_err(internal_error)?
+        .enabled
+    {
+        return Err((StatusCode::CONFLICT, "切换订阅前请先关闭链式代理".into()));
+    }
+    let (mut profile, config) = state.profiles.read_profile(&id).map_err(internal_error)?;
+    let was_running = apply_with_commit(&state, config, ConfigSource::Profile, || {
+        state.profiles.mark_active(&id)
+    })
+    .await?;
+    profile.active = true;
     Ok(Json(
         serde_json::json!({"status":"success","active_profile":profile,"reloaded":was_running}),
+    ))
+}
+
+async fn ui_settings(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let c = state.config.read().await;
+    Json(serde_json::json!({
+        "port": c.port, "socks-port": c.socks_port, "mixed-port": c.mixed_port,
+        "unified-delay": c.unified_delay, "tcp-concurrent": c.tcp_concurrent,
+        "vision-preconnect": c.vision_preconnect,
+        "tun": {"stack": c.tun.as_ref().and_then(|t| t.stack.as_deref())},
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct SettingsPatch {
+    port: Option<u16>,
+    socks_port: Option<u16>,
+    mixed_port: Option<u16>,
+    mode: Option<String>,
+    unified_delay: Option<bool>,
+    tcp_concurrent: Option<bool>,
+    vision_preconnect: Option<bool>,
+    tun: Option<StackPatch>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StackPatch {
+    stack: String,
+}
+
+async fn patch_settings(
+    State(state): State<AppState>,
+    Json(patch): Json<SettingsPatch>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // Read and merge under the same lock as profile changes. Never send the subscription
+    // through the WebView just to change a switch.
+    let _guard = state.config_change.lock().await;
+    let current = state.config.read().await;
+    let unchanged = patch.port.is_none_or(|v| v == current.port)
+        && patch.socks_port.is_none_or(|v| v == current.socks_port)
+        && patch
+            .mixed_port
+            .is_none_or(|v| v == current.mixed_port.unwrap_or(0))
+        && patch
+            .mode
+            .as_deref()
+            .is_none_or(|v| v.eq_ignore_ascii_case(&current.mode))
+        && patch
+            .unified_delay
+            .is_none_or(|v| v == current.unified_delay)
+        && patch
+            .tcp_concurrent
+            .is_none_or(|v| v == current.tcp_concurrent)
+        && patch
+            .vision_preconnect
+            .is_none_or(|v| v == current.vision_preconnect)
+        && patch
+            .tun
+            .as_ref()
+            .is_none_or(|v| current.tun.as_ref().and_then(|t| t.stack.as_ref()) == Some(&v.stack));
+    if unchanged {
+        return Ok(Json(
+            serde_json::json!({"status":"success","reloaded":false}),
+        ));
+    }
+    let mut config = current.clone();
+    drop(current);
+    config.port = patch.port.unwrap_or(config.port);
+    config.socks_port = patch.socks_port.unwrap_or(config.socks_port);
+    config.mixed_port = patch.mixed_port.or(config.mixed_port);
+    config.mode = patch.mode.unwrap_or(config.mode);
+    config.unified_delay = patch.unified_delay.unwrap_or(config.unified_delay);
+    config.tcp_concurrent = patch.tcp_concurrent.unwrap_or(config.tcp_concurrent);
+    config.vision_preconnect = patch.vision_preconnect.unwrap_or(config.vision_preconnect);
+    if let Some(tun) = patch.tun {
+        if !matches!(tun.stack.as_str(), "system" | "mixed" | "gvisor") {
+            return Err((StatusCode::BAD_REQUEST, "Invalid TUN stack".into()));
+        }
+        config.tun.get_or_insert_with(Default::default).stack = Some(tun.stack);
+    }
+    crate::profile_store::validate_config(&config).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let reloaded = apply_config_locked(&state, config, ConfigSource::Settings).await?;
+    Ok(Json(
+        serde_json::json!({"status":"success","reloaded":reloaded}),
     ))
 }
 
@@ -1166,53 +1573,150 @@ enum ConfigSource {
 // Keep imported YAML intact. Only normalize the runtime copy passed to Meow.
 async fn apply_config(
     state: &AppState,
-    mut config: crate::config::Config,
+    config: crate::config::Config,
     source: ConfigSource,
 ) -> Result<bool, ApiError> {
     let _guard = state.config_change.lock().await;
-    {
+    apply_config_locked(state, config, source).await
+}
+
+async fn apply_config_locked(
+    state: &AppState,
+    config: crate::config::Config,
+    source: ConfigSource,
+) -> Result<bool, ApiError> {
+    apply_with_commit(state, config, source, || Ok(())).await
+}
+
+// The caller holds config_change throughout. Do not publish a new profile or
+// replace its source file until the runtime, relay and system integration agree.
+async fn apply_with_commit(
+    state: &AppState,
+    mut config: crate::config::Config,
+    source: ConfigSource,
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, ApiError> {
+    let local_port = |c: &crate::config::Config| c.mixed_port.filter(|p| *p > 0).unwrap_or(c.port);
+    let port_changed = {
         let local = state.config.read().await;
         config.core_path = local.core_path.clone();
-        // Subscriptions must not opt the user back into speculative traffic.
         if matches!(source, ConfigSource::Profile) {
             config.vision_preconnect = local.vision_preconnect;
         }
         if config.tun.is_none() {
             config.tun = local.tun.clone();
         }
-    }
+        local_port(&local) != local_port(&config)
+    };
     normalize_core_config(&mut config);
+    validate_chain_config(state, &config)?;
     let yaml = serde_yaml::to_string(&config).map_err(internal_error)?;
-    let proxy = crate::system_proxy::status()
-        .map_err(internal_error)?
-        .managed;
-    if proxy {
-        disable_system_proxy().await?;
+    let proxy = port_changed
+        && crate::system_proxy::status()
+            .map_err(internal_error)?
+            .managed;
+    let old_status = state.meow.lock().await.status();
+    let restart = old_status != Status::Stopped;
+    if old_status == Status::Running && matches!(source, ConfigSource::Profile) {
+        let compatible = {
+            let current = state.config.read().await;
+            live_reload::compatible(&current, &config)
+        };
+        if compatible {
+            let chain =
+                crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+            if let Some(prepared) = live_reload::Prepared::new(state, &config, &chain).await? {
+                let previous_yaml = std::fs::read(&state.config_path).map_err(internal_error)?;
+                prepared
+                    .apply(state, &chain, || {
+                        ProfileStore::write_atomic(&state.config_path, yaml.as_bytes())?;
+                        if let Err(error) = commit() {
+                            ProfileStore::write_atomic(&state.config_path, &previous_yaml)?;
+                            return Err(error);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                *state.config.write().await = config;
+                return Ok(true);
+            }
+        }
+    }
+    {
+        let current = state.config.read().await;
+        crate::core::meow_core::check_listeners(
+            &config,
+            (old_status == Status::Running).then_some(&*current),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     }
     let resume = suspend_tun(state).await?;
-    {
-        let mut current = state.config.write().await;
-        let mut core = state.meow.lock().await;
-        tokio::fs::write(&state.config_path, yaml)
-            .await
-            .map_err(internal_error)?;
-        *current = config;
-        if core.status() == Status::Stopped {
-            return Ok(false);
+    let mut previous = None;
+    let attempt = async {
+        if proxy {
+            let _ = disable_system_proxy().await?;
         }
-        core.stop().await.map_err(internal_error)?;
-        core.start(&current, &state.config_path)
-            .await
-            .map_err(internal_error)?;
+        {
+            let mut current = state.config.write().await;
+            ProfileStore::write_atomic(&state.config_path, yaml.as_bytes())
+                .map_err(internal_error)?;
+            previous = Some(std::mem::replace(&mut *current, config));
+        }
+        if restart {
+            start_and_verify(state, true).await?;
+            if proxy {
+                let _ = enable_system_proxy(State(state.clone())).await?;
+            }
+            if resume {
+                set_tun(state, true).await?;
+            }
+        }
+        commit().map_err(internal_error)
     }
-    wait_for_controller(state).await?;
-    if proxy {
-        enable_system_proxy(State(state.clone())).await?;
+    .await;
+    if let Err(error) = attempt {
+        let restore = async {
+            if let Some(old) = previous {
+                let old_yaml = serde_yaml::to_string(&old).map_err(internal_error)?;
+                {
+                    let mut current = state.config.write().await;
+                    *current = old;
+                    ProfileStore::write_atomic(&state.config_path, old_yaml.as_bytes())
+                        .map_err(internal_error)?;
+                }
+                if old_status == Status::Running {
+                    start_and_verify(state, true).await?;
+                } else {
+                    state
+                        .meow
+                        .lock()
+                        .await
+                        .stop()
+                        .await
+                        .map_err(internal_error)?;
+                }
+            }
+            if proxy {
+                let _ = enable_system_proxy(State(state.clone())).await?;
+            }
+            if resume && !tun_enabled(state).await? {
+                set_tun(state, true).await?;
+            }
+            Ok::<(), ApiError>(())
+        }
+        .await;
+        if restore.is_err() {
+            return Err(internal_error("无法恢复上次配置，请检查端口并重启内核"));
+        }
+        if old_status == Status::Running {
+            return Err((
+                error.0,
+                "新配置未生效，已恢复上次配置，请检查端口和节点设置".into(),
+            ));
+        }
+        return Err(error);
     }
-    if resume {
-        set_tun(state, true).await?;
-    }
-    Ok(true)
+    Ok(restart)
 }
 
 async fn get_config_yaml(State(state): State<AppState>) -> Result<String, (StatusCode, String)> {
@@ -1220,10 +1724,21 @@ async fn get_config_yaml(State(state): State<AppState>) -> Result<String, (Statu
     serde_yaml::to_string(&*config).map_err(internal_error)
 }
 
-async fn get_clash_info(State(state): State<AppState>) -> Json<serde_json::Value> {
+#[derive(Deserialize)]
+struct InfoOptions {
+    #[serde(default)]
+    regions: bool,
+}
+
+async fn get_clash_info(
+    State(state): State<AppState>,
+    Query(options): Query<InfoOptions>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let config = state.config.read().await;
-    Json(serde_json::json!({
-        "mixed_port": config.mixed_port.unwrap_or(config.port),
+    let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+    let mut info = serde_json::json!({
+        "chain": if chain.enabled { Some(chain.hops) } else { None },
+        "mixed_port": config.mixed_port.filter(|p| *p > 0).unwrap_or(config.port),
         "socks_port": config.socks_port,
         "port": config.port,
         "redir_port": config.redir_port,
@@ -1235,7 +1750,17 @@ async fn get_clash_info(State(state): State<AppState>) -> Json<serde_json::Value
         "ipv6": config.ipv6,
         "external_controller": config.external_controller,
         "secret": config.secret,
-    }))
+    });
+    if options.regions {
+        let hints = regions::Hints::collect(config.proxies.as_deref().unwrap_or_default());
+        drop(config);
+        let db = state
+            .config_path
+            .with_file_name("meow")
+            .join("Country.mmdb");
+        info["regions"] = serde_json::json!(hints.resolve(db, state.regions).await);
+    }
+    Ok(Json(info))
 }
 
 async fn get_config(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1303,43 +1828,74 @@ async fn controller_request(
         _ => {}
     }
     url.set_path(path);
-    let mut request = state.controller_client.request(method, url);
+    let client = state
+        .meow
+        .lock()
+        .await
+        .controller()
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "meow 核心未运行".into()))?;
+    let mut request = client.request(method, url);
     if let Some(secret) = config.secret.as_deref().filter(|value| !value.is_empty()) {
         request = request.bearer_auth(secret);
     }
     Ok(request)
 }
 
-async fn core_json(
-    State(state): State<AppState>,
+async fn controller_bytes(
+    state: &AppState,
     path: &'static str,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    if !matches!(state.meow.lock().await.status(), Status::Running) {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "meow 核心未运行".into()));
-    }
-    let response = controller_request(&state, reqwest::Method::GET, path)
+) -> Result<axum::body::Bytes, ApiError> {
+    let response = controller_request(state, reqwest::Method::GET, path)
         .await?
         .send()
         .await
         .map_err(internal_error)?;
     let status = response.status();
-    let body = response.text().await.map_err(internal_error)?;
+    let body = response.bytes().await.map_err(internal_error)?;
     if !status.is_success() {
-        return Err((StatusCode::BAD_GATEWAY, body));
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            String::from_utf8_lossy(&body).into_owned(),
+        ));
     }
-    serde_json::from_str(&body)
+    Ok(body)
+}
+
+async fn core_json(
+    State(state): State<AppState>,
+    path: &'static str,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let bytes = controller_bytes(&state, path).await?;
+    serde_json::from_slice(&bytes)
         .map(Json)
         .map_err(internal_error)
 }
+
+// Forward large snapshots without building and reserializing a second JSON tree.
+async fn forward_snapshot(
+    State(state): State<AppState>,
+    path: &'static str,
+) -> Result<axum::response::Response, ApiError> {
+    let body = controller_bytes(&state, path).await?;
+    snapshot_response(body)
+}
+
+fn snapshot_response(body: axum::body::Bytes) -> Result<axum::response::Response, ApiError> {
+    serde_json::from_slice::<serde::de::IgnoredAny>(&body).map_err(internal_error)?;
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response())
+}
+
 async fn core_version(
     state: State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     core_json(state, "/version").await
 }
-async fn core_proxies(
-    state: State<AppState>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    core_json(state, "/proxies").await
+async fn core_proxies(state: State<AppState>) -> Result<axum::response::Response, ApiError> {
+    forward_snapshot(state, "/proxies").await
 }
 async fn core_groups(
     state: State<AppState>,
@@ -1384,20 +1940,16 @@ async fn core_groups(
     }
     Ok(Json(serde_json::json!({"proxies":groups})))
 }
-async fn core_connections(
-    state: State<AppState>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    core_json(state, "/connections").await
+async fn core_connections(state: State<AppState>) -> Result<axum::response::Response, ApiError> {
+    forward_snapshot(state, "/connections").await
 }
 async fn core_traffic(
     state: State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     core_json(state, "/traffic").await
 }
-async fn core_rules(
-    state: State<AppState>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    core_json(state, "/rules").await
+async fn core_rules(state: State<AppState>) -> Result<axum::response::Response, ApiError> {
+    forward_snapshot(state, "/rules").await
 }
 
 #[derive(Deserialize)]
@@ -1534,6 +2086,116 @@ fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
 }
 
+async fn get_proxy_chain(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // The chain file is published atomically. A page read must not queue behind Wintun.
+    let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+    let config = state.config.read().await;
+    Ok(Json(chain.view(&config)))
+}
+
+// Verify the ordered route before restoring system integration. A missing or
+// shortened relay is a startup failure, even if the controller is reachable.
+async fn verify_proxy_chain(state: &AppState) -> Result<(), ApiError> {
+    let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+    let check = check_relay(state, &chain).await;
+    if check.is_err() {
+        state
+            .meow
+            .lock()
+            .await
+            .stop()
+            .await
+            .map_err(internal_error)?;
+    }
+    check
+}
+
+async fn check_relay(state: &AppState, chain: &crate::proxy_chain::Chain) -> Result<(), ApiError> {
+    if !chain.enabled {
+        return Ok(());
+    }
+    let snapshot = core_json(State(state.clone()), "/proxies").await?;
+    let relay = &snapshot["proxies"][crate::proxy_chain::TARGET];
+    let ordered = relay["all"].as_array().is_some_and(|v| {
+        v.iter()
+            .map(|p| p.as_str().or_else(|| p["name"].as_str()))
+            .eq(chain.hops.iter().map(|name| Some(name.as_str())))
+    });
+    if !ordered
+        || !relay["type"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("relay"))
+    {
+        return Err((StatusCode::BAD_GATEWAY, "内核未加载完整链路".into()));
+    }
+    Ok(())
+}
+
+async fn update_proxy_chain(
+    State(state): State<AppState>,
+    Json(next): Json<crate::proxy_chain::Chain>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // Finish rollback even if the WebView navigates away mid-restart.
+    tokio::spawn(async move {
+        let _guard = state.config_change.lock().await;
+        let previous =
+            crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+        let view = {
+            let config = state.config.read().await;
+            if next.enabled || next.hops != previous.hops {
+                next.validate(&config)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            }
+            next.view(&config)
+        };
+        if previous == next {
+            return Ok(Json(view));
+        }
+        let reload = (next.enabled || previous.enabled)
+            && state.meow.lock().await.status() == Status::Running;
+        if reload {
+            let config = state.config.read().await.clone();
+            if let Some(prepared) = live_reload::Prepared::new(&state, &config, &next).await? {
+                prepared
+                    .apply(&state, &next, || {
+                        next.save(&state.config_path).map_err(|e| e.to_string())
+                    })
+                    .await?;
+                return Ok(Json(view));
+            }
+        }
+        let tun = reload && tun_enabled(&state).await?;
+        next.save(&state.config_path).map_err(internal_error)?;
+        if reload {
+            if let Err((code, _)) = launch_core_locked(&state, true).await {
+                previous.save(&state.config_path).map_err(internal_error)?;
+                let _ = launch_core_locked(&state, true)
+                    .await
+                    .map_err(|_| internal_error("链路设置已撤销，恢复内核失败"))?;
+                if tun && !tun_enabled(&state).await? {
+                    set_tun(&state, true).await?;
+                }
+                return Err((code, "链路未生效，已恢复上次设置，请检查节点配置".into()));
+            }
+        }
+        Ok(Json(view))
+    })
+    .await
+    .map_err(internal_error)?
+}
+
+fn validate_chain_config(state: &AppState, config: &crate::config::Config) -> Result<(), ApiError> {
+    let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+    if chain.enabled {
+        chain
+            .validate(config)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+    Ok(())
+}
+
 async fn get_app_routing(
     State(state): State<AppState>,
 ) -> Result<Json<crate::app_routing::Routing>, ApiError> {
@@ -1561,30 +2223,26 @@ async fn update_app_routing(
         return Ok(Json(next));
     }
     let reload = (next.mode != previous.mode || next.active() != previous.active())
-        && !state
+        && (!state
             .config
             .read()
             .await
             .mode
             .eq_ignore_ascii_case("direct")
+            || crate::proxy_chain::Chain::load(&state.config_path)
+                .map_err(internal_error)?
+                .enabled)
         && state.meow.lock().await.status() == Status::Running;
-    let proxy = reload
-        && crate::system_proxy::status()
-            .map_err(internal_error)?
-            .managed;
     let tun = reload && tun_enabled(&state).await?;
     next.save(&state.config_path).map_err(internal_error)?;
     if reload {
         if let Err((code, reason)) = launch_core_locked(&state, true).await {
             previous.save(&state.config_path).map_err(internal_error)?;
-            launch_core_locked(&state, true)
+            let _ = launch_core_locked(&state, true)
                 .await
                 .map_err(|(_, e)| internal_error(format!("分流设置已撤销，恢复内核失败：{e}")))?;
-            if proxy {
-                let _ = enable_system_proxy(State(state.clone())).await?;
-            }
             if tun && !tun_enabled(&state).await? {
-                let _ = set_tun(&state, true).await?;
+                set_tun(&state, true).await?;
             }
             return Err((code, format!("应用分流未生效，已恢复上次设置。{reason}")));
         }

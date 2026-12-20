@@ -40,5 +40,9 @@ try {
 } finally { $zip.Dispose() }
 Copy-Item -LiteralPath $temp -Destination "$dist.zip" -Force
 Remove-Item -LiteralPath $temp
-Write-Output "Packaged $dist.zip"
+$version = ((Get-Content -LiteralPath .\Cargo.toml | Select-String '^version = "([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
+if (!$version) { throw 'Missing release version' }
+$artifact = Join-Path $PSScriptRoot "Clash-Meow-$version-windows-x64.zip"
+Copy-Item -LiteralPath "$dist.zip" -Destination $artifact -Force
+Write-Output "Packaged $artifact"
 

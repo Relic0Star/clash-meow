@@ -3,9 +3,15 @@ use axum::{http::StatusCode, Json};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+mod package;
+mod transfer;
+pub use transfer::{
+    cleanup_previous, download, install, on_exit, register_exit, resume_proxy, status,
+};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const API: &str = "https://api.github.com/repos/Relic0Star/clash-meow/releases/latest";
+const REPO: &str = "https://github.com/Relic0Star/clash-meow";
 const DOWNLOADS: &str = "https://github.com/Relic0Star/clash-meow/releases/latest";
 type Error = (StatusCode, &'static str);
 const INVALID: Error = (StatusCode::BAD_GATEWAY, "无法识别 GitHub 上的正式版本");
@@ -15,6 +21,16 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    size: u64,
+    digest: Option<String>,
+    state: String,
 }
 
 #[derive(Serialize, Debug)]
@@ -22,9 +38,10 @@ pub struct Update {
     current: &'static str,
     latest: String,
     available: bool,
+    downloadable: bool,
 }
 
-fn compare(current: &'static str, release: Release) -> Result<Update, Error> {
+fn compare(current: &'static str, release: &Release) -> Result<Update, Error> {
     let tag = release.tag_name.trim();
     let version = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
     let latest = Version::parse(version).map_err(|_| INVALID)?;
@@ -32,10 +49,12 @@ fn compare(current: &'static str, release: Release) -> Result<Update, Error> {
         return Err(INVALID);
     }
     let installed = Version::parse(current).map_err(|_| INVALID)?;
+    let available = latest.cmp_precedence(&installed).is_gt();
     Ok(Update {
         current,
         latest: latest.to_string(),
-        available: latest.cmp_precedence(&installed).is_gt(),
+        available,
+        downloadable: available && transfer::asset(release, version).is_some(),
     })
 }
 
@@ -77,7 +96,7 @@ async fn fetch_release(client: &reqwest::Client, endpoint: &str) -> Result<Relea
 
 // Require a JSON request from the local UI. Never accept a URL or a program
 // name from the caller, a profile or the remote release metadata.
-pub async fn check(Json(()): Json<()>) -> Result<Json<Update>, Error> {
+fn client() -> Result<reqwest::Client, Error> {
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("Clash-Meow/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(5))
@@ -92,17 +111,28 @@ pub async fn check(Json(()): Json<()>) -> Result<Json<Update>, Error> {
             }
         }
     }
-    let client = builder.build().map_err(network_error)?;
-    let release = fetch_release(&client, API).await?;
-    compare(CURRENT, release).map(Json)
+    builder.build().map_err(network_error)
+}
+
+pub async fn check(Json(()): Json<()>) -> Result<Json<Update>, Error> {
+    let release = fetch_release(&client()?, API).await?;
+    compare(CURRENT, &release).map(Json)
 }
 
 pub async fn open_release(Json(()): Json<()>) -> Result<StatusCode, Error> {
+    launch_browser(DOWNLOADS).await
+}
+
+pub async fn open_repo(Json(()): Json<()>) -> Result<StatusCode, Error> {
+    launch_browser(REPO).await
+}
+
+async fn launch_browser(target: &'static str) -> Result<StatusCode, Error> {
     let failed = (
         StatusCode::INTERNAL_SERVER_ERROR,
         "无法打开默认浏览器，请在 GitHub 查看发布页",
     );
-    tokio::task::spawn_blocking(|| open::that(DOWNLOADS))
+    tokio::task::spawn_blocking(move || open::that(target))
         .await
         .map_err(|_| failed)?
         .map_err(|_| failed)?;
@@ -118,6 +148,7 @@ mod tests {
             tag_name: tag.into(),
             draft: false,
             prerelease: false,
+            assets: vec![],
         }
     }
 
@@ -131,7 +162,10 @@ mod tests {
             ("0.1.1", "V0.1.0", false),
             ("0.1.1", "0.1.1+build.2", false),
         ] {
-            assert_eq!(compare(installed, stable(tag)).unwrap().available, expected);
+            assert_eq!(
+                compare(installed, &stable(tag)).unwrap().available,
+                expected
+            );
         }
     }
 
@@ -144,11 +178,11 @@ mod tests {
             "v1.0.0/other",
             "v1.0.0<script>",
         ] {
-            assert!(compare("0.1.0", stable(tag)).is_err());
+            assert!(compare("0.1.0", &stable(tag)).is_err());
         }
         assert!(compare(
             "0.1.0",
-            Release {
+            &Release {
                 draft: true,
                 ..stable("v1.0.0")
             }
@@ -156,7 +190,7 @@ mod tests {
         .is_err());
         assert!(compare(
             "0.1.0",
-            Release {
+            &Release {
                 prerelease: true,
                 ..stable("v1.0.0")
             }
@@ -188,7 +222,7 @@ mod tests {
         let release = fetch_release(&client, &format!("{origin}/latest"))
             .await
             .unwrap();
-        assert!(compare("0.1.1", release).unwrap().available);
+        assert!(compare("0.1.1", &release).unwrap().available);
         for (path, status) in [
             ("limit", StatusCode::TOO_MANY_REQUESTS),
             ("broken", StatusCode::BAD_GATEWAY),

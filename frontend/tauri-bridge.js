@@ -118,9 +118,16 @@
     get_embedded_server_port: async () => Number(location.port)||9090,
     get_app_dir: async () => API,
     get_system_hostname: async () => location.hostname || 'localhost',
-    get_runtime_state: async () => {
-      const s = await coreGet('/api/state');
+    get_runtime_state: async ({overview=false,logs=false,since}={}) => {
+      const query = new URLSearchParams();
+      if (overview) query.set('overview','true');
+      if (logs) {
+        query.set('logs','true');
+        if (since != null) query.set('since',String(since));
+      }
+      const s = await coreGet('/api/ui/runtime' + (query.toString() ? '?' + query : ''));
       return {
+        proxy:s.proxy, traffic:s.traffic, logs:s.logs, revision:s.revision, append:s.append, retained:s.retained,
         core: s.core, coreHealthy: s.healthy, mode: s.healthy ? 'Sidecar' : 'NotRunning',
         coreFailure: s.error ? { kind: 'startFailed', detail: s.error } : null,
         service: 'unavailable', serviceUnavailableReason: null, pendingAction: null,

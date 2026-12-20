@@ -12,7 +12,7 @@ use tokio::{
 };
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(3);
-const IDLE_LIMIT: Duration = Duration::from_millis(1800);
+const IDLE_LIMIT: Duration = Duration::from_secs(4);
 static CAPACITY: Semaphore = Semaphore::const_new(4);
 
 type Outer = Box<dyn Stream>;
@@ -118,6 +118,7 @@ mod tests {
         let _peer = prepare(&slot);
         assert!(slot.claim().now_or_never().is_none()); // work in progress
         yield_now().await;
+        advance(Duration::from_secs(3)).await;
         assert!(slot.claim().await.is_some());
         assert!(slot.claim().await.is_none());
         yield_now().await;

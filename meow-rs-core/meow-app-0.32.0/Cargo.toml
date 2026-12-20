@@ -272,6 +272,9 @@ path = "tests/vless_reality_mimic_runtime.rs"
 [dependencies.anyhow]
 version = "1"
 
+[dependencies.axum]
+version = "0.8"
+
 [dependencies.base64]
 version = "0.22"
 
@@ -326,6 +329,10 @@ version = "0.12"
 
 [dependencies.same-file]
 version = "1"
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
 
 [dependencies.tokio]
 version = "1"

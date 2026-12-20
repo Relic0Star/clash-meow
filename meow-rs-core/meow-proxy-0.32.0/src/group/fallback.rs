@@ -399,6 +399,10 @@ impl ProxySelection for FallbackGroup {
             )
             .await;
         }
+        #[cfg(feature = "vless-vision")]
+        if proxy.alive_for_url(&self.test_url) {
+            crate::vless_adapter::prepare_selected(proxy.as_ref()).await;
+        }
         Ok(())
     }
 

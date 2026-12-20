@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 pub use crate::core::config_manager::load_config;
+
+fn rule_mode() -> String {
+    "rule".to_owned()
+}
 
 fn enabled() -> bool {
     true
@@ -46,7 +50,7 @@ pub struct Config {
     #[serde(default, rename = "bind-address", alias = "bind_address")]
     pub bind_address: String,
 
-    #[serde(default)]
+    #[serde(default = "rule_mode")]
     pub mode: String,
 
     #[serde(default, rename = "log-level", alias = "log_level")]
@@ -79,6 +83,23 @@ pub struct Config {
 
     #[serde(default)]
     pub rules: Option<Vec<String>>,
+
+    #[serde(
+        default,
+        rename = "rule-providers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rule_providers: Option<serde_json::Value>,
+    #[serde(
+        default,
+        rename = "proxy-providers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub proxy_providers: Option<serde_json::Value>,
+    #[serde(default, rename = "sub-rules", skip_serializing_if = "Option::is_none")]
+    pub sub_rules: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<serde_json::Value>,
 }
 
 impl Default for Config {
@@ -95,7 +116,7 @@ impl Default for Config {
             mixed_port: None,
             allow_lan: false,
             bind_address: "0.0.0.0".to_string(),
-            mode: "Rule".to_string(),
+            mode: rule_mode(),
             log_level: "info".to_string(),
             ipv6: false,
             external_controller: None,
@@ -106,13 +127,17 @@ impl Default for Config {
             proxies: None,
             proxy_groups: None,
             rules: None,
+            rule_providers: None,
+            proxy_providers: None,
+            sub_rules: None,
+            hosts: None,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsConfig {
-    #[serde(default, alias = "enable")]
+    #[serde(default, rename = "enable", alias = "enabled")]
     pub enabled: bool,
 
     #[serde(default)]
@@ -124,8 +149,17 @@ pub struct DnsConfig {
     #[serde(default)]
     pub fallback: Option<Vec<String>>,
 
-    #[serde(default)]
-    pub fallback_filter: Option<String>,
+    #[serde(
+        default,
+        rename = "fallback-filter",
+        alias = "fallback_filter",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fallback_filter: Option<serde_json::Value>,
+
+    // Keep nameserver-policy, default-nameserver, IPv6 and other kernel DNS options.
+    #[serde(flatten)]
+    pub options: BTreeMap<String, serde_json::Value>,
 
     #[serde(default, rename = "enhanced-mode", alias = "enhanced_mode")]
     pub enhanced_mode: Option<String>,
@@ -137,7 +171,7 @@ pub struct DnsConfig {
     pub fake_ip_filter: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct TunConfig {
     pub enable: bool,
@@ -184,7 +218,7 @@ pub struct ProxyConfig {
     #[serde(rename = "type")]
     pub proxy_type: String,
     #[serde(flatten)]
-    pub details: HashMap<String, serde_json::Value>,
+    pub details: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,7 +226,10 @@ pub struct ProxyGroupConfig {
     pub name: String,
     #[serde(rename = "type")]
     pub group_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proxies: Vec<String>,
+    #[serde(flatten)]
+    pub options: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]

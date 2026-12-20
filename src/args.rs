@@ -5,6 +5,9 @@ use std::path::PathBuf;
 #[command(name = "clash-meow")]
 #[command(about = "A Clash implementation based on meow-rs", long_about = None)]
 pub struct Args {
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    pub quit_for_install: Option<PathBuf>,
     /// Path to the configuration file
     #[arg(short, long)]
     pub config: Option<PathBuf>,

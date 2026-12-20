@@ -1,5 +1,5 @@
 #define MyAppName "Clash Meow"
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.1.4"
 #define MyAppExeName "clash-meow.exe"
 #define RepoURL "https://github.com/Relic0Star/clash-meow"
 #define PackageDir "clash-meow-windows-x64"
@@ -32,12 +32,19 @@ OutputBaseFilename=Clash-Meow-{#MyAppVersion}-windows-x64-Setup
 Compression=lzma2
 SolidCompression=yes
 RestartApplications=no
+CloseApplications=no
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+
+[CustomMessages]
+chinesesimplified.QuitFailed=旧版 Clash Meow 未能退出。请从通知区域右键选择“退出 Clash Meow”，等待内核结束后重试。
+chinesetraditional.QuitFailed=舊版 Clash Meow 無法結束。請從系統匣選擇「結束 Clash Meow」，等候核心結束後重試。
+english.QuitFailed=Clash Meow is still running. Choose Quit Clash Meow from its tray menu, wait for the core to exit, and retry.
+japanese.QuitFailed=Clash Meow を終了できません。トレイから終了し、コアの停止後に再試行してください。
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -67,6 +74,31 @@ Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:Launch
 
 
 [Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Helper, Params: String;
+  Code: Integer;
+begin
+  Result := '';
+  if not FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then Exit;
+  Helper := ExpandConstant('{tmp}\{#MyAppExeName}');
+  if not FileExists(Helper) then ExtractTemporaryFile('{#MyAppExeName}');
+  Params := '--quit-for-install "' + ExpandConstant('{app}') + '"';
+  if not Exec(Helper, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+  begin
+    Result := CustomMessage('QuitFailed');
+    Exit;
+  end;
+  { A non-elevated installer cannot send WM_COMMAND to an elevated TUN client. }
+  if (Code = 5) and not IsAdmin then
+    if not ShellExec('runas', Helper, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+    begin
+      Result := CustomMessage('QuitFailed');
+      Exit;
+    end;
+  if Code <> 0 then Result := CustomMessage('QuitFailed');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   FileName, Locale: String;

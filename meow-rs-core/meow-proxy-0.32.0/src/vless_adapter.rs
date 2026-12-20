@@ -78,6 +78,27 @@ static PRECONNECT_ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(
     )
 });
 
+// WrappedProxy owns the per-node socket policy and exposes only ProxyAdapter.
+// Enter through its dial scope so a manual pick cannot bypass that policy.
+// The private marker never comes from network metadata or a user request.
+#[cfg(feature = "vless-vision")]
+tokio::task_local! {
+    static PREPARE_ONLY: ();
+}
+
+#[cfg(feature = "vless-vision")]
+pub(crate) async fn prepare_selected(proxy: &dyn ProxyAdapter) {
+    if proxy.adapter_type() != AdapterType::Vless
+        || proxy.has_configured_dialer()
+        || !*PRECONNECT_ENABLED
+        || tokio::runtime::Handle::try_current().is_err()
+    {
+        return;
+    }
+    let metadata = Metadata::default();
+    let _ = PREPARE_ONLY.scope((), proxy.dial_tcp(&metadata)).await;
+}
+
 pub struct VlessAdapter {
     #[cfg(feature = "vless-vision")]
     spare: vision_spare::Slot,
@@ -361,6 +382,10 @@ impl VlessAdapter {
         if self.encryption.is_some() {
             return false;
         }
+        #[cfg(feature = "mux")]
+        if self.mux.is_some() {
+            return false;
+        }
         let opts = meow_common::dialer_opts();
         let fence = socket::resolution_fence();
         !opts.needs_socket2()
@@ -524,6 +549,15 @@ impl ProxyAdapter for VlessAdapter {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        #[cfg(feature = "vless-vision")]
+        if metadata.dst_port == 0 && PREPARE_ONLY.try_with(|_| ()).is_ok() {
+            // No mux stream, destination, VLESS header or user payload. Only
+            // enqueue the bounded outer handshake, never await it on selection.
+            if self.may_preconnect(false) {
+                self.preconnect();
+            }
+            return Err(MeowError::NotSupported("preconnect only".into()));
+        }
         debug!(
             "VLESS connecting to {} via {} flow={:?}",
             metadata.remote_address(),
@@ -762,6 +796,49 @@ mod tests {
         .await;
         a.flow = None;
         assert!(!a.may_preconnect(false));
+    }
+
+    #[cfg(feature = "vless-vision")]
+    #[tokio::test]
+    async fn manual_pick_respects_socket_policy_and_coalesces_handshakes() {
+        use meow_transport::tls::{TlsConfig, TlsLayer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counter(Arc<AtomicUsize>);
+        #[async_trait]
+        impl crate::dialer::TcpDialer for Counter {
+            async fn dial(
+                &self,
+                _: &str,
+                _: u16,
+                _: bool,
+            ) -> std::io::Result<Box<dyn meow_transport::Stream>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                std::future::pending().await
+            }
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut a = make_adapter(Some(VlessFlow::XtlsRprxVision), false);
+        a.dialer = Arc::new(Counter(Arc::clone(&count)));
+        Arc::get_mut(&mut a.transport).unwrap().push(Box::new(
+            TlsLayer::new(&TlsConfig::new("example.com")).unwrap(),
+        ));
+        let opts = meow_common::DialerOpts {
+            ip_version: meow_common::IpVersion::Ipv4,
+            ..Default::default()
+        };
+        meow_common::dialer_opts_scope(opts, prepare_selected(&a)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        prepare_selected(&a).await;
+        prepare_selected(&a).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            usize::from(*PRECONNECT_ENABLED)
+        );
+        a.reset_sessions();
     }
 
     fn make_adapter(flow: Option<VlessFlow>, udp: bool) -> VlessAdapter {

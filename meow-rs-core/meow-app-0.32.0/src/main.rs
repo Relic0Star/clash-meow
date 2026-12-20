@@ -315,6 +315,100 @@ where
     Ok(())
 }
 
+// The desktop negotiates a lightweight view on the existing status route.
+// Only a successful response from Meow's authenticated router can carry data.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopSnapshot {
+    upload_total: meow_common::atomic::Int,
+    download_total: meow_common::atomic::Int,
+    connection_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connections: Option<Vec<meow_tunnel::statistics::ConnectionInfo>>,
+}
+
+fn connection_revision(ids: impl Iterator<Item = impl std::hash::Hash>) -> String {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    for id in ids {
+        id.hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+fn desktop_router(server: &ApiServer, tunnel: &Tunnel) -> axum::Router {
+    use axum::{
+        extract::Request,
+        http::{header, Method, StatusCode},
+        middleware::{from_fn, Next},
+        response::IntoResponse,
+    };
+
+    let stats = Arc::clone(tunnel.statistics());
+    server
+        .router()
+        .layer(from_fn(move |request: Request, next: Next| {
+            let stats = Arc::clone(&stats);
+            async move {
+                const VIEW: &str = "x-meow-snapshot";
+                let kind = request.headers().get(VIEW).and_then(|h| h.to_str().ok());
+                if request.method() != Method::GET
+                    || request.uri().path() != "/version"
+                    || !matches!(kind, Some("summary" | "connections"))
+                {
+                    return next.run(request).await;
+                }
+                let list = kind == Some("connections");
+                let cursor = request.headers().get("x-meow-revision").cloned();
+                let mut response = next.run(request).await;
+                if response.status() != StatusCode::OK {
+                    return response;
+                }
+                let (upload_total, download_total) = stats.snapshot();
+                let mut snapshot = DesktopSnapshot {
+                    upload_total,
+                    download_total,
+                    connection_count: stats.active_connection_count(),
+                    revision: None,
+                    connections: None,
+                };
+                if list {
+                    // Rows are immutable for a connection ID except for counters,
+                    // which the connections page does not display.
+                    snapshot.revision = cursor.and_then(|previous| {
+                        let current =
+                            connection_revision(stats.connections.iter().map(|entry| *entry.key()));
+                        (previous == current.as_str()).then_some(current)
+                    });
+                    if snapshot.revision.is_none() {
+                        let rows = stats.active_connections();
+                        // Use exactly the IDs sent, even if the table changed mid-request.
+                        snapshot.connection_count = rows.len();
+                        snapshot.revision =
+                            Some(connection_revision(rows.iter().map(|row| row.id)));
+                        snapshot.connections = Some(rows);
+                    }
+                }
+                let json = axum::Json(snapshot).into_response();
+                if !json.status().is_success() {
+                    return json;
+                }
+                response.headers_mut().remove(header::CONTENT_LENGTH);
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                response
+                    .headers_mut()
+                    .insert(VIEW, header::HeaderValue::from_static("1"));
+                *response.body_mut() = json.into_body();
+                response
+            }
+        }))
+}
+
 fn main() -> Result<()> {
     // dhat profiler guard — must be the first local, lives for the duration of main().
     // Writes dh_out.json on drop. Active only when compiled with --features dhat-heap.
@@ -2042,9 +2136,12 @@ async fn run(
                 config_path.as_deref(),
             );
             bound_any = true;
-            let server = std::sync::Arc::clone(&api_server);
+            let router = desktop_router(&api_server, &tunnel);
+            let bound = socket.local_addr()?;
+            info!("REST API listening on {bound}");
+            info!("Web UI available at http://{bound}/ui");
             tokio::spawn(async move {
-                if let Err(e) = server.run_on(socket).await {
+                if let Err(e) = axum::serve(socket, router).await {
                     error!("API server error: {}", e);
                 }
             });

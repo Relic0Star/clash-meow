@@ -138,13 +138,35 @@ pub struct RuntimeFile {
     _file: fs::File,
 }
 
+// Cold starts and controller reloads must use identical routing and strictness.
+pub fn overlay_yaml(
+    base: &Config,
+    selection: &crate::proxy_chain::Chain,
+    routing: &Routing,
+) -> Result<Option<String>> {
+    let chain = selection.effective(base)?;
+    let routed = routing.effective(chain.as_ref().unwrap_or(base));
+    let Some(effective) = routed.as_ref().or(chain.as_ref()) else {
+        return Ok(None);
+    };
+    let mut yaml = String::new();
+    if chain.is_some() {
+        yaml.push_str("strict: true\n");
+    }
+    if routed.is_some() {
+        yaml.push_str("find-process-mode: always\n");
+    }
+    yaml.push_str(&serde_yaml::to_string(effective)?);
+    Ok(Some(yaml))
+}
+
 impl RuntimeFile {
     pub fn prepare(base: &Config, config_path: &Path) -> Result<Option<Self>> {
         let routing = Routing::load(config_path)?;
-        let Some(effective) = routing.effective(base) else {
+        let chain = crate::proxy_chain::Chain::load(config_path)?;
+        let Some(yaml) = overlay_yaml(base, &chain, &routing)? else {
             return Ok(None);
         };
-        let yaml = serde_yaml::to_string(&effective)?;
         let path = config_path.with_file_name(format!(".meow-runtime-{}.yaml", std::process::id()));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -159,8 +181,8 @@ impl RuntimeFile {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&path).context("无法创建应用分流运行配置")?;
-        writeln!(file, "find-process-mode: always\n{yaml}")?;
+        let mut file = options.open(&path).context("无法创建内核运行配置")?;
+        file.write_all(yaml.as_bytes())?;
         file.flush()?;
         Ok(Some(Self {
             path,

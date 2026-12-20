@@ -5,6 +5,9 @@
 **/profiles/
 **/profiles.json
 **/app-routing.json
+**/proxy-chain.json
+**/.meow-runtime-*.yaml
+**/.meow-update-*/
 **/tun-preference.json
 *.local.yaml
 *.local.yml
@@ -30,6 +33,9 @@
 /release-windows/
 /clash-meow-windows-x64/
 /meow-rs-extract/
+# Geo data downloaded during kernel integration tests
+/meow-rs-core/meow-app-*/meow/Country.mmdb
+/meow-rs-core/meow-app-*/meow/geosite.dat
 *.zip
 *.exe
 *.pdb

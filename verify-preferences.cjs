@@ -48,7 +48,7 @@ async function freePort(){
   browser=await chromium.launch({channel:'msedge',headless:true});
   p=await browser.newPage({viewport:{width:980,height:640}});p.setDefaultTimeout(11000);
   const errors=[];p.on('pageerror',e=>{errors.push(e.message); console.log('Page error:',e.message)});
-  let mode='new',calls=0,opens=0;
+  let mode='new',calls=0,opens=0,repo=0,downloads=0,installs=0,phase='idle';
   const wait=async()=>p.waitForSelector('body:not(.pending)',{state:'attached'});
   const go=async a=>{await p.locator('[data-action="'+a+'"]:visible').first().click();await wait()};
   const screenshot=async name=>{if(process.env.MEOW_TEST_SCREENSHOTS){await sleep(380);await p.screenshot({path:path.join(process.env.MEOW_TEST_SCREENSHOTS,name+'.png')})}};
@@ -57,7 +57,18 @@ async function freePort(){
     const current=await p.locator('meta[name="clash-meow-version"]').getAttribute('content');
     if(mode==='offline')return route.fulfill({status:502,body:'无法连接 GitHub，请检查网络后重试'});
     if(mode==='slow')await sleep(900);
-    await route.fulfill({json:{current,latest:mode==='new'?'9.9.9':current,available:mode==='new'}});
+    const available=mode==='new'||mode==='download';
+    await route.fulfill({json:{current,latest:available?'9.9.9':current,available,downloadable:mode==='download'}});
+  });
+  await p.route('**/api/updates/repository',r=>{repo++;assert.equal(r.request().postData(),'null');return r.fulfill({status:204})});
+  const progress=()=>({phase,version:phase==='idle'?'':'9.9.9',total:100,received:phase==='downloading'?35:100,error:phase==='failed'?'更新包校验失败，未更改现有版本':null});
+  await p.route('**/api/updates/download',r=>{
+    downloads++;assert.deepEqual(r.request().postDataJSON(),{version:'9.9.9'});
+    phase='downloading';return r.fulfill({json:progress()});
+  });
+  await p.route('**/api/updates/status',r=>r.fulfill({json:progress()}));
+  await p.route('**/api/updates/install',r=>{
+    installs++;assert.deepEqual(r.request().postDataJSON(),{version:'9.9.9'});return r.fulfill({status:202});
   });
   await p.route('**/api/updates/open',async r=>{opens++;assert.equal(r.request().postData(),'null');await r.fulfill({status:204})});
   await p.goto(origin);await wait();
@@ -67,6 +78,9 @@ async function freePort(){
   await go('snooze');assert.ok(await p.locator('#updateBanner').isHidden());
   await go('settings');assert.equal(await p.locator('.preferences [data-action=release]').isVisible(),true);
   await go('release');await p.waitForTimeout(150);assert.equal(opens,1);
+  assert.equal(await p.innerText('[data-action=repository]'),'前往github仓库');
+  assert.equal(await p.locator('[data-action=repository] svg path').count(),1);
+  await go('repository');await p.waitForTimeout(120);assert.equal(repo,1);
   const lang=async code=>{
     await p.locator('#languageShortcut').click();
     await p.locator('dialog[open] input[value="'+code+'"]').check();
@@ -85,6 +99,13 @@ async function freePort(){
   mode='new';await go('checkVersion');await p.waitForFunction(()=>document.querySelector('#checkStatus').innerText.includes('9.9.9'));
   assert.equal(await p.locator('#toast').isVisible(),false,'No stale status after a check completed on another page');
   await screenshot('en-settings');
+  const checked=Math.floor(Date.now()/1000);
+  await p.route('**/api/profiles',r=>r.fulfill({json:{current:'local',items:[
+   {uid:'local',name:'Local',type:'local'},
+   {uid:'sub',name:'Work',type:'remote',usage:{provider:'Example Network',checked,upload:1073741824,download:2147483648,total:4294967296,expire:1950000000}},
+   {uid:'expired',name:'Travel',type:'remote',usage:{provider:'Metro',checked,upload:1,download:5000,total:4300,expire:1500000000}},
+   {uid:'missing',name:'Other',type:'remote',usage:{checked,provider:'example.test'}}
+  ]}}));
   for(const [code,title] of [['en','Overview'],['ja','概要'],['zh-TW','概覽'],['zh-CN','概览']]){
    if(code!=='en')await lang(code);
    for(const a of ['home','nodes','profiles','apps','connections','rules','logs','settings']){
@@ -95,15 +116,38 @@ async function freePort(){
      const residual=interfaceText.replaceAll('默认配置','').replaceAll('自动选择','').replaceAll('节点选择','').match(/[\u4e00-\u9fff]{2,}/g);
      assert.equal(residual,null,'Untranslated text on '+a);
     }
-    if(a==='profiles'){await go('import');await go('cancel')}
+    if(a==='profiles'){
+     assert.match(await p.innerText('#profile-sub'),/Example Network/);
+     assert.match(await p.innerText('#profile-sub'),/3 GiB/);
+     assert.equal(await p.getAttribute('#profile-sub .quotaBar','aria-valuenow'),'75');
+     assert.equal(await p.getAttribute('#profile-expired .quotaBar','aria-valuenow'),'100');
+     assert.equal(await p.locator('#profile-expired .usage .danger').count(),2);
+     assert.equal(await p.locator('#profile-missing .quotaBar,#profile-local .usage').count(),0);
+     await screenshot(code+'-profiles');await go('import');await go('cancel')
+    }
     if(a==='apps'){await go('appMode');await screenshot(code+'-apps')}
    }
   }
+  mode='download';await go('checkVersion');
+  await p.waitForFunction(()=>document.querySelector('.preferences [data-action=release]').textContent==='下载更新');
+  await go('release');await p.waitForFunction(()=>document.querySelector('#updateProgress').value===35);
+  assert(await p.isDisabled('[data-action=checkVersion]'));await screenshot('download');
+  await go('home');assert.match(await p.innerText('#updateBanner'),/35%/);
+  phase='failed';await p.waitForFunction(()=>document.querySelector('#updateBanner').textContent.includes('校验失败'));
+  await go('release');await go('settings');assert.equal(downloads,2);
+  phase='verifying';await p.waitForFunction(()=>document.querySelector('#checkStatus').innerText.includes('正在校验'));
+  phase='ready';await p.waitForFunction(()=>document.querySelector('#checkStatus').innerText.includes('已就绪'));
+  await p.reload();await wait();await go('settings');
+  await p.waitForFunction(()=>document.querySelector('.preferences [data-action=release]').textContent==='重启并更新');
+  await go('release');await go('cancel');assert.equal(installs,0);
+  await go('release');await p.locator('#confirm').click();await wait();
+  assert.equal(installs,1);assert.equal(opens,1);
+  phase='idle';mode='new';
   await lang('ja');await p.goto('about:blank');await stop();await start();
   await p.goto(origin);await wait();await go('settings');
   assert.equal(await p.getAttribute('html','lang'),'ja');assert.equal(await p.innerText('#heading'),'設定');
   assert.ok((await p.innerText('.preferences')).includes('更新を確認'));
-  assert.deepEqual(errors,[]);console.log('PASS automatic and manual checks, offline, navigation, update notice, language picker, four locales, restart persistence');
+  assert.deepEqual(errors,[]);console.log('PASS repository, in-app download, verification, retry, restart confirmation, automatic and manual checks, offline, navigation, update notice, language picker, four locales, restart persistence');
  } finally {
   await browser?.close();await stop();
   const parent=fs.realpathSync(os.tmpdir()),target=fs.realpathSync(cwd);
