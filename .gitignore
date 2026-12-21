@@ -9,6 +9,8 @@
 **/.meow-runtime-*.yaml
 **/.meow-update-*/
 **/tun-preference.json
+**/privacy-preference.json
+**/encrypted-dns.json
 **/accelerator.json
 *.local.yaml
 *.local.yml

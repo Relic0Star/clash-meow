@@ -326,7 +326,7 @@ pub fn runtime_yaml(
     let routed = routing.apply(&mut config);
     let mut yaml = String::new();
     if selection.enabled || routing.dedicated_exit() {
-        yaml.push_str("strict: true\n");
+        config.strict = true;
     }
     if routed && routing.active().is_some_and(|names| !names.is_empty()) {
         yaml.push_str("find-process-mode: always\n");

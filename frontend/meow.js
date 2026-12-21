@@ -202,7 +202,9 @@ async function openRelease(repository=false){
 function status(){
  $('core').textContent=runtime.coreHealthy?tr('Meow 内核运行中'):tr('内核未就绪');
  $('dot').className=runtime.coreHealthy?'online':'';
- $('warning').hidden=runtime.coreHealthy;
+ $('warning').hidden=runtime.coreHealthy&&!runtime.restoreError&&!runtime.disconnected;
+ if(runtime.disconnected){$('warning').textContent=tr('TUN 服务已断开，系统阻断已解除');return}
+ if(runtime.restoreError){$('warning').textContent=tr('网络保护未恢复，请前往安全页检查')+' · '+clean(tr(runtime.restoreError));return}
  $('warning').textContent=runtime.protected?tr('内核未就绪 · 系统阻断仍开启'):clean(tr(runtime.coreFailure?.detail)||tr('内核未启动，请检查端口或在设置中重新启动。'));
 }
 async function readNodes(){
@@ -391,12 +393,12 @@ function changeAccelerator(input){
  confirmAction(tr('加速器优先'),hint+' '+tr('避让会暂停所有应用的 TUN 和 Clash 系统代理，部分连接可能中断或改为直连。手动指定本地代理端口的应用仍可走 Clash。'),apply);
 }
 function tunLabel(){
- if(runtime.protected)return tr('本次网络保护');
+ if(runtime.protected)return tr('网络保护');
  if(tun.accelerator?.active&&!tun.enable)return tun.saved?tr('已暂停 · 避让结束后恢复'):tr('已暂停 · 加速器优先');
  if(tunBusy())return tun.pending?tr('正在启动虚拟网卡…'):tr('正在关闭虚拟网卡…');
  if(tun.enable)return tr('已启用 · 下次启动自动恢复');
  if(tun.saved)return tr('恢复失败，请重试或取消自动恢复');
- return tun.admin?tr('开启后下次启动自动恢复'):tr('开启需管理员权限');
+ return tun.admin||tun.service?tr('开启后下次启动自动恢复'):tr('请在设置中安装或修复 TUN 服务');
 }
 function paintTun(){
  const el=$('tunSwitch');
@@ -458,9 +460,29 @@ function chainSummary(){
  const route=[tr('本机'),...info.chain,tr('目标')].join(' → ');
  return `<div class="card chainSummary row"><div class="tools"><span class="tile">${icon('chain')}</span><div class="ellipsis"><h3>${tr('链式代理')} · ${tr('{0} 跳',info.chain.length)}</h3><small class="ellipsis" title="${esc(route)}">${tr('本机')} → ${routeCaption(info.chain)} → ${tr('目标')}</small></div></div>${btn('chain',tr('管理链路')+icon('more'),'','flat')}</div>`;
 }
+let previewController=null;
+function resetPreview(){
+ if(previewController){previewController.abort();previewController=null}
+}
+async function previewDraft(){
+ const button=$('previewPair'),out=$('previewResult');
+ if(!button||!out||previewController||changing||draftHops?.length!==2||runtime.protected)return;
+ const controller=previewController=new AbortController();
+ const current=()=>previewController===controller&&out===$('previewResult');
+ button.disabled=true;out.textContent=tr('正在测速');
+ const ms=value=>Number.isFinite(value)&&value>0?value+' ms':tr('测试失败');
+ try{
+  const data=await send('/api/proxy-chain/preview','POST',{hops:[...draftHops]},controller.signal);
+  if(!current())return;
+  out.textContent=tr('出口单跳 {0} · 加密双跳 {1}',ms(data.single),ms(data.chain));
+  if(data.single&&(!data.chain||data.chain>data.single))out.textContent+=' · '+tr('速度优先建议单跳');
+ }catch(e){if(current())out.textContent=tr(e.message)}
+ finally{if(previewController===controller){previewController=null;button.disabled=false}}
+}
 function chainView(){
  const dirty=chainDirty(),selected=new Map(chain.candidates.map(p=>[p.name,p.kind]));
  const valid=draftHops.length>=2&&draftHops.every(n=>selected.has(n));
+ const pair=valid&&draftHops.length===2&&draftHops.every(n=>chain.encrypted?.includes(n));
  const current=chain.enabled?(runtime.coreHealthy?tr('链路已加载'):tr('内核未就绪')):tr('未启用');
  const move=(action,i,label,sign,disabled=false)=>`<button class="chainMove" data-action="${action}" data-value="${i}" title="${label}" aria-label="${label}" ${disabled?'disabled':''}>${sign}</button>`;
  const hops=draftHops.map((n,i)=>{
@@ -477,6 +499,7 @@ function chainView(){
  <ol class="hopList"><li class="hopEnd"><span class="hopNum">${icon('home')}</span>${tr('本机')}</li>
  ${hops||`<li class="hopBlank">${tr('从可用节点中添加入口和出口')}</li>`}
  <li class="hopEnd"><span class="hopNum">${icon('globe')}</span>${tr('目标')}</li></ol>
+ ${pair?'<div class="pairCheck"><button id="previewPair" data-action="previewPair">'+icon('speed')+tr('试测加密双跳')+'</button><small role="status" id="previewResult">'+tr('分别测试出口单跳和完整双跳，当前连接不变。')+'</small></div>':''}
  <div class="chainSave"><small>${dirty?tr('尚未应用 · 保存后会切换链路'):tr('增加跳数通常会提高延迟。')}</small>
  <div class="tools">${dirty?btn('resetChain',tr('撤销'),'','flat'):''}<button data-action="applyChain" class="primary" ${!valid||(chain.enabled&&!dirty)?'disabled':''}>${chain.enabled?tr('保存并应用'):tr('启用链路')}</button></div></div></section>
  <section class="card chainPicker"><div class="row"><h3>${tr('可用节点')}</h3><span id="chainCount" class="muted"></span></div><input id="chainSearch" type="search" placeholder="${tr('搜索节点')}" value="${esc(chainQuery)}"><div id="chainChoices"></div>
@@ -515,7 +538,10 @@ async function probeChain(){
 }
 async function chainAction(a,v){
  if(a==='moreHops'){chainLimit+=100;return paintChainChoices()}
- if(a==='applyChain')return startChange('chain',()=>saveChain(true));
+ if(a==='applyChain'){
+  if(previewController)return notice(tr('正在测速'));
+  return startChange('chain',()=>saveChain(true));
+ }
  if(a==='stopChain')return confirmAction(tr('关闭链式代理'),tr('将恢复原代理模式和订阅规则，并保留上次使用的链路。'),()=>startChange('chain',()=>saveChain(false)));
 
  const i=Number(v),scroll=$('chainChoices').scrollTop;
@@ -714,35 +740,129 @@ document.addEventListener('change',e=>{
 let privacy=null;
 const privacyDraft={node:'',deny:'',blockHttp:false};
 function privacyRow(){
- return '<div class="table privacy"><div class="line"><div class="tools"><span class="tile">'+icon('security')+'</span><div><strong>'+tr('本次网络保护')+'</strong><small>'+
-  tr(runtime.coreHealthy?'系统阻断已启用 · 查看保护详情':'内核未就绪 · 系统阻断仍开启')+
+ return '<div class="table privacy"><div class="line"><div class="tools"><span class="tile">'+icon('security')+'</span><div><strong>'+tr('网络保护')+'</strong><small>'+
+  tr(runtime.disconnected?'TUN 服务已断开，系统阻断已解除':runtime.coreHealthy?'系统阻断已启用 · 查看保护详情':'内核未就绪 · 系统阻断仍开启')+
   '</small></div></div>'+btn('security',tr('查看与解除')+icon('more'),'','flat')+'</div></div>';
+}
+let secureScan=null;
+function stopSecureScan(){
+ const job=secureScan;
+ if(!job)return;
+ secureScan=null;
+ job.controller.abort();
+ if($('securePick'))$('securePick').textContent=tr('优选低延迟');
+ if($('secureResult'))$('secureResult').textContent=tr('仅测试加密节点，不会切换当前连接。');
+ paintPrivacy();
+}
+async function pickSecure(){
+ if(secureScan)return stopSecureScan();
+ if(page!=='security'||!privacy||privacy.active||changing||!runtime.coreHealthy)return;
+ const candidates=[...new Set(privacy.nodes.map(n=>n.name))];
+ const job=secureScan={controller:new AbortController()};
+ const button=$('securePick'),result=$('secureResult');
+ const current=()=>secureScan===job&&page==='security'&&$('secureResult')===result;
+ const measure=async name=>{
+  try{
+   const r=await invoke('plugin:mihomo|delay_proxy_by_name',{proxyName:name,testUrl:'https://cp.cloudflare.com/generate_204',timeout:2800,expected:'204',signal:job.controller.signal});
+   return Number.isFinite(r.delay)&&r.delay>0?r.delay:0;
+  }catch{return 0}
+ };
+ const hits=[];
+ let index=0,done=0;
+ const deadline=performance.now()+9000;
+ button.textContent=tr('停止测速');paintPrivacy();
+ const progress=()=>{result.textContent=tr('正在测速')+' · '+done+' / '+candidates.length};
+ progress();
+ try{
+  await Promise.all(Array.from({length:Math.min(4,candidates.length)},async()=>{
+   while(current()&&index<candidates.length&&performance.now()<deadline){
+    const name=candidates[index++],ms=await measure(name);
+    if(!current())return;
+    if(ms)hits.push({name,ms});
+    done++;progress();
+   }
+  }));
+  if(!current())return;
+  result.textContent=tr('正在复测候选节点…');
+  const best=hits.sort((a,b)=>a.ms-b.ms).slice(0,3);
+  await Promise.all(best.map(async item=>{
+   const again=await measure(item.name);
+   item.score=again?Math.max(item.ms,again):Infinity;
+  }));
+  if(!current())return;
+  const choice=best.filter(n=>Number.isFinite(n.score)).sort((a,b)=>a.score-b.score)[0];
+  if(!choice){result.textContent=tr('没有节点连续通过两次测试，已保留原选择。');return}
+  privacyDraft.node=choice.name;$('privacyNode').value=choice.name;
+  result.textContent=tr('已预选 · {0} ms · 已测 {1}/{2}，开启保护后生效',choice.score,done,candidates.length);
+ }finally{
+  if(secureScan===job){secureScan=null;button.textContent=tr('优选低延迟');paintPrivacy()}
+ }
+}
+const dnsLabel=entry=>(entry.provider==='AliDNS'?tr('阿里云'):entry.provider==='DNSPod'?tr('腾讯 DNSPod'):entry.provider)+' · '+entry.ip;
+function dnsRow(s,audit){
+ const choices=s.dnsOptions||[],selected=choices.find(x=>x.ip===s.dns);
+ const title='<strong id="dnsLabel">'+tr('加密 DNS')+' · DoH</strong>';
+ if(s.active)return '<div class="line"><div>'+title+'<small>'+tr('解除保护后可更换服务器')+'</small></div><span class="secureValue" id="activeDns">'+esc(selected?dnsLabel(selected):s.dns)+'</span></div>';
+ const options=[true,false].map(mainland=>'<optgroup label="'+tr(mainland?'中国大陆':'海外')+'">'+choices.filter(x=>x.mainland===mainland).map(x=>'<option value="'+esc(x.ip)+'"'+(x.ip===s.dns?' selected':'')+'>'+esc(dnsLabel(x))+'</option>').join('')+'</optgroup>').join('');
+ return '<div class="line dnsChoice"><div>'+title+'<small>'+tr('用于网络保护和双跳试测，普通模式沿用订阅 DNS。')+'</small><small>'+audit+'</small></div>'+
+  '<div class="dnsControls"><select id="privacyDns" aria-labelledby="dnsLabel">'+options+'</select>'+
+  '<button id="dnsTest" data-action="dnsTest" aria-describedby="dnsResult">'+tr('测试')+'</button>'+
+  '<small id="dnsResult" role="status">'+tr('测试仅查询 example.com')+'</small></div></div>';
+}
+let dnsProbe=null;
+async function testDns(){
+ if(changing||dnsProbe||!privacy||privacy.active||page!=='security')return;
+ const dns=privacy.dns,result=$('dnsResult'),job=dnsProbe=new AbortController();
+ const current=()=>dnsProbe===job&&$('dnsResult')===result&&privacy?.dns===dns;
+ result.textContent=tr('正在测试加密 DNS');paintPrivacy();
+ try{
+  const res=await send('/api/privacy/dns/test','POST',{dns},job.signal);
+  if(current()&&res.dns===dns)result.textContent=tr('解析成功 · {0} ms',res.delay);
+ }catch(e){if(current()&&!job.signal.aborted)result.textContent=tr(e.message)}
+ finally{if(dnsProbe===job){dnsProbe=null;paintPrivacy()}}
+}
+function chooseDns(el){
+ const s=privacy,dns=el.value;
+ if(!s||s.active||busy||changing||dnsProbe){el.value=s?.dns||'';return}
+ if(dns===s.dns)return;
+ void run(async()=>{
+  el.disabled=true;
+  try{
+   await send('/api/privacy/dns','PUT',{dns});
+   s.dns=dns;
+   $('dnsResult').textContent=tr('已保存 · 测试仅查询 example.com');
+  }finally{el.value=s.dns;paintPrivacy()}
+ });
 }
 function securityView(){
  const s=privacy;
  if(!s)return empty(tr('正在连接'));
  const on=s.active,unavailable=on&&(!s.ready||!runtime.coreHealthy);
- const state=on?tr(unavailable?'内核未就绪 · 系统阻断仍开启':'双栈 TUN 已就绪'):tr(!s.admin?'开启需管理员权限':!s.nodes.length?'没有可用的加密节点':'未开启');
+ const canProtect=s.admin||s.service;
+ const state=on?tr(s.disconnected?'TUN 服务已断开，系统阻断已解除':unavailable?'内核未就绪 · 系统阻断仍开启':'双栈 TUN 已就绪'):tr(!canProtect?'请在设置中安装或修复 TUN 服务':!s.nodes.length?'没有可用的加密节点':'未开启');
  const blockHttp=on?!!s.blockHttp:privacyDraft.blockHttp;
  const httpPorts=s.httpPorts||[];
  const ports=esc(s.ports.join(', '));
- const intro='<section class="card securityHero '+(on?unavailable?'blocked':'enabled':'')+'"><div class="row"><div class="tools"><span class="tile">'+icon('security')+'</span><div><h2 id="privacyTitle">'+tr('本次网络保护')+'</h2><small role="status">'+state+'</small></div></div>'+
+ const intro='<section class="card securityHero '+(on?unavailable?'blocked':'enabled':'')+'"><div class="row"><div class="tools"><span class="tile">'+icon('security')+'</span><div><h2 id="privacyTitle">'+tr('网络保护')+'</h2><small role="status">'+state+'</small></div></div>'+
   '<button id="privacySwitch" class="switch" role="switch" aria-checked="'+on+'" aria-labelledby="privacyTitle" aria-describedby="privacyHelp" data-action="privacy"></button></div>'+
   '<p id="privacyHelp">'+tr('加密节点 · 加密 DNS · 双栈故障阻断')+'</p></section>';
  const dnsCheck=on?'':s.resolvers?tr('原配置的 {0} 项 DNS 上游中，{1} 项未确认加密',s.resolvers,s.unverified):tr('原配置未指定可核验的 DNS 上游');
- let node,deny,help='<p class="securityHint">'+tr('保护仅在本次运行期间生效，退出客户端后解除。')+'</p>';
+ let node,deny,help='<p class="securityHint">'+tr(s.saved===false?'本次保护未保存，退出后不会自动恢复。':'完全退出时解除保护，下次启动自动恢复。手动关闭可取消恢复。')+'</p>';
  if(on){
   node='<strong class="secureValue">'+esc(s.node)+'</strong>';
   deny='<strong>'+tr('已应用 {0} 条',s.blocked)+'</strong>';
  }else{
-  const choices=s.nodes.map(n=>'<option value="'+esc(n.name)+'"'+(n.name===privacyDraft.node?' selected':'')+'>'+esc(n.name)+' · '+esc(n.type.toUpperCase())+'</option>').join('');
+  const choices=s.nodes.map(n=>'<option value="'+esc(n.name)+'"'+(n.name===privacyDraft.node?' selected':'')+'>'+esc(n.name)+' · '+esc(n.type.toUpperCase())+(n.reality?' · REALITY':'')+'</option>').join('');
   node='<select id="privacyNode" name="node" aria-labelledby="nodeLabel" required><option value="">'+tr(s.nodes.length?'选择节点':'没有可用的加密节点')+'</option>'+choices+'</select>';
   deny='<textarea name="deny" id="privacyDeny" aria-labelledby="denyLabel" rows="3" maxlength="65536" spellcheck="false" placeholder="example.org&#10;192.0.2.0/24&#10;2001:db8::/32">'+esc(privacyDraft.deny)+'</textarea>';
-  help='<p class="securityHint">'+tr('请以管理员身份开启本机 TUN，关闭应用分流、链式代理和加速器优先')+'</p>';
+  help='<p class="securityHint">'+tr('自动开启 TUN。请先关闭应用分流、链式代理和加速器优先。')+'</p>';
+  if(!canProtect)help+=btn('settings',tr('前往设置')+icon('more'),'','flat');
+  if(s.saved)help+='<div class="table"><div class="line"><div><strong>'+tr('网络保护未恢复，请前往安全页检查')+'</strong><small>'+esc(clean(tr(s.restoreError||'')))+'</small></div><div class="tools">'+btn('retryPrivacy',tr('重试'))+btn('forgetPrivacy',tr('取消自动恢复'),'','flat')+'</div></div></div>';
  }
  return '<div class="stack securityPage">'+intro+help+
-  '<section class="table"><div class="line"><div><strong id="nodeLabel">'+tr('加密节点')+'</strong>'+(on?'':'<small>'+tr('仅支持 IP 地址节点，已排除 {0} 个不兼容节点',s.excluded)+'</small>')+'</div>'+node+'</div>'+
-  '<div class="line"><div><strong>'+tr('加密 DNS')+'</strong>'+(dnsCheck?'<small>'+dnsCheck+'</small>':'')+'</div><span class="secureValue">Cloudflare DoH · '+esc(s.dns)+'</span></div>'+
+  '<section class="table"><div class="line"><div><strong id="nodeLabel">'+tr('加密节点')+'</strong>'+(on?'':'<small>'+tr('可选 {0} 个，已排除 {1} 个。域名节点仅在确认后解析并固定 IP。',s.nodes.length,s.excluded)+'</small>')+'</div>'+node+'</div>'+
+  (on?'':'<div class="line secureSpeed"><div><strong>'+tr('速度优先')+'</strong><small id="secureResult" role="status">'+tr('仅测试加密节点，不会切换当前连接。')+'</small></div><button id="securePick" data-action="securePick">'+tr('优选低延迟')+'</button></div>')+
+  dnsRow(s,dnsCheck)+
   '<div class="line"><div><strong>'+tr('故障阻断')+'</strong><small>'+tr('内核异常退出时阻止直连，直到关闭保护或退出客户端。')+'</small></div><span class="secureValue">IPv4 / IPv6</span></div></section>'+
   '<section class="table"><div class="line"><div><strong id="blockHttpLabel">'+tr('阻断常见 HTTP 端口')+'</strong><small id="blockHttpHelp">'+tr('随本次保护生效。按端口阻断，可能影响其他服务。')+' '+esc(httpPorts.join(', '))+'</small></div>'+
   '<button id="blockHttp" class="switch" role="switch" aria-labelledby="blockHttpLabel" aria-describedby="blockHttpHelp" aria-checked="'+blockHttp+'" data-action="blockHttp"></button></div>'+
@@ -753,10 +873,13 @@ function paintPrivacy(){
  const el=$('privacySwitch');
  if(!el||!privacy)return;
  const pending=changing==='privacy';
+ if($('privacyDns'))$('privacyDns').disabled=!!changing||!!dnsProbe||!privacy.dnsOptions?.length;
+ if($('dnsTest'))$('dnsTest').disabled=!!changing||!!dnsProbe||!privacy.dnsOptions?.length;
  el.setAttribute('aria-busy',String(pending));
- el.disabled=!!changing||(!privacy.active&&(!privacy.admin||!privacy.nodes.length));
+ el.disabled=!!changing||!!secureScan||!!dnsProbe||(!privacy.active&&((!privacy.admin&&!privacy.service)||!privacy.nodes.length));
  $('blockHttp').disabled=pending||privacy.active||!privacy.httpPorts?.length;
- if($('privacyNode'))$('privacyNode').disabled=pending||!privacy.nodes.length;
+ if($('privacyNode'))$('privacyNode').disabled=pending||!!secureScan||!privacy.nodes.length;
+ if($('securePick'))$('securePick').disabled=!!changing||!runtime.coreHealthy||!privacy.nodes.length;
  if($('privacyDeny'))$('privacyDeny').disabled=pending;
 }
 function privacyDialog(){
@@ -764,21 +887,36 @@ function privacyDialog(){
  const change=body=>startChange('privacy',async()=>{
   await send('/api/privacy','PUT',{...body,confirm:true});
   resetTests();last=null;history=[];groupName='';connections=[];connectionRevision=undefined;
-  notice(tr(body.enable?'已启用本次网络保护':'已解除本次网络保护'));
+  notice(tr(body.enable?'已启用网络保护':'已解除网络保护'));
  });
  if(privacy.active){
-  return dialog(tr('解除保护'),'<p>'+tr('解除后会重启内核，恢复原订阅和网络策略。')+'</p>',tr('解除保护'),()=>change({enable:false}));
+  return dialog(tr('解除保护'),'<p>'+tr('解除后会取消自动恢复，重启内核并恢复原订阅和网络策略。')+'</p>',tr('解除保护'),()=>change({enable:false}));
  }
  if(!$('privacyNode').reportValidity())return;
- const node=$('privacyNode').value,deny=$('privacyDeny').value,blockHttp=privacyDraft.blockHttp;
- const form='<div class="privacyForm"><strong>'+esc(node)+'</strong>'+(blockHttp?'<small>'+tr('阻断常见 HTTP 端口')+' · '+esc(privacy.httpPorts.join(', '))+'</small>':'')+'<p>'+tr('将重启内核，使用 Cloudflare 加密 DNS，并临时接管系统 DNS。其他应用只能通过此节点外连，局域网和现有连接可能中断。')+'</p>'+
-  '<label class="ack"><input required type="checkbox" name="ack">'+tr('我了解内核故障时将阻断外连，退出客户端后保护结束。')+'</label></div>';
- dialog(tr('本次网络保护'),form,tr('确认启用'),data=>{
-  if(data.get('ack')&&node)change({enable:true,node,deny,blockHttp});
+ const node=$('privacyNode').value,deny=$('privacyDeny').value,blockHttp=privacyDraft.blockHttp,dns=privacy.dns;
+ const selected=privacy.dnsOptions.find(x=>x.ip===dns);
+ if(!selected)return notice(tr('请选择列表中的加密 DNS'));
+ const form='<div class="privacyForm"><strong>'+esc(node)+'</strong>'+(blockHttp?'<small>'+tr('阻断常见 HTTP 端口')+' · '+esc(privacy.httpPorts.join(', '))+'</small>':'')+'<p>'+tr('将重启内核，使用 {0} 加密 DNS，并临时接管系统 DNS。其他应用只能通过此节点外连，局域网和现有连接可能中断。',esc(dnsLabel(selected)))+'</p>'+
+  '<label class="ack"><input required type="checkbox" name="ack">'+tr('我了解内核故障时会阻断外连。完全退出后解除，下次启动自动恢复。')+'</label></div>';
+ dialog(tr('网络保护'),form,tr('确认启用'),data=>{
+  if(data.get('ack')&&node)change({enable:true,node,deny,blockHttp,dns});
  });
 }
+let tunService={};
+function servicePanel(){
+ const s=tunService;
+ return '<section class="table" id="servicePanel"><div class="line"><div class="tools"><span class="tile">'+icon('tun')+'</span><div><strong>'+tr('TUN 服务')+'</strong><small role="status">'+tr(s.running?'正在运行 · 支持普通权限':s.installed?'服务已停止':'未安装')+'</small></div></div><div class="tools">'+
+  btn('serviceInstall',tr(s.installed?'修复服务':'安装服务'))+(s.installed?btn('serviceRemove',tr('卸载服务'),'','flat'):'')+'</div></div><div class="line"><small>'+tr('安装时需要 Windows 管理员授权。之后可用普通权限开启 TUN 和网络保护。')+'</small></div></section>';
+}
+function changeService(install){
+ const title=tr(install?tunService.installed?'修复服务':'安装服务':'卸载服务');
+ confirmAction(title,tr(install?'将为当前账户安装随 Windows 启动的服务。仅在客户端请求时接管网络。':'卸载后，开启 TUN 和网络保护需要管理员权限。'),()=>startChange('service',async()=>{
+  await send('/api/tun-service','PUT',{install,confirm:true});
+  notice(tr(install?'TUN 服务已启动':'TUN 服务已卸载'));
+ }));
+}
 function settings(){
- return '<div class="stack">'+updatePanel()+'<div class="table">'+[['port',tr('HTTP 端口')],['socks-port',tr('SOCKS 端口')],['mixed-port',tr('混合端口')]].map(([k,t])=>`<div class="line">${t}<strong>${cfg[k]||tr('关闭')}</strong></div>`).join('')+
+ return '<div class="stack">'+updatePanel()+servicePanel()+'<div class="table">'+[['port',tr('HTTP 端口')],['socks-port',tr('SOCKS 端口')],['mixed-port',tr('混合端口')]].map(([k,t])=>`<div class="line">${t}<strong>${cfg[k]||tr('关闭')}</strong></div>`).join('')+
  `<div class="line">${tr('本地监听端口')}${btn('ports',tr('修改端口'))}</div></div><div class="table">`+
  [['unified-delay',tr('统一延迟'),tr('预热连接后再测量响应时间')],['tcp-concurrent',tr('TCP 并发连接'),tr('同时尝试多个解析地址')],['vision-preconnect',tr('Vision 预连接'),tr('切换或使用节点后提前握手，加快下次访问，稍增流量')]].map(([k,t,s])=>`<div class="line"><div>${t}<small>${s}</small></div><button role="switch" class="switch" data-action="option" data-value="${k}" aria-label="${t}" aria-checked="${!!cfg[k]}"></button></div>`).join('')+
  `<div class="line">${tr('TUN 协议栈')}<select id="stack">${['system','gvisor','mixed'].map(s=>`<option ${cfg.tun?.stack===s?'selected':''}>${s}</option>`).join('')}</select></div></div><small>${tr('更改配置会重启内核，现有连接可能中断。')}</small></div>`;
@@ -852,6 +990,7 @@ function refreshUsage(){
  }
 }
 function render(){
+ resetPreview();stopSecureScan();
  $('heading').textContent=names[page];
  document.querySelectorAll('aside button').forEach(b=>b.classList.toggle('active',b.dataset.action===page));
  let actions='',html='';
@@ -899,6 +1038,8 @@ function acceptLogs(state){
  return true;
 }
 async function refresh(){
+ dnsProbe?.abort();dnsProbe=null;
+ resetPreview();stopSecureScan();
  viewRevision++;
  const ready=invoke('get_runtime_state',runtimeOptions());
  const revision=tunRevision,needsTun=page==='home'||page==='apps'||page==='chain';
@@ -943,7 +1084,7 @@ async function refresh(){
   if(runtime.coreHealthy)traffic(await get('/api/ui/connections'));
  }
  if(page==='logs')acceptLogs(runtime);
- if(page==='settings')cfg=await get('/api/ui/settings');
+ if(page==='settings')[cfg,tunService]=await Promise.all([get('/api/ui/settings'),get('/api/tun-service')]);
  render();
  if(page==='profiles')refreshUsage();
 }
@@ -956,11 +1097,11 @@ const confirmAction=(title,msg,fn)=>dialog(title,'<p>'+esc(msg)+'</p>',tr('确�
 // Configuration changes can wait for providers or the Windows adapter.
 // Keep navigation independent while serializing conflicting writes.
 let changing='',refreshQueued=false;
-const writes=new Set(['privacy','tun','forgetTun','mode','proxy','restart','saveApps','applyChain','stopChain','activate','update','delete','import','local','ports','option','pick','auto','probeChain','batch','delay']);
+const writes=new Set(['serviceInstall','serviceRemove','retryPrivacy','forgetPrivacy','privacy','tun','forgetTun','mode','proxy','restart','saveApps','applyChain','stopChain','activate','update','delete','import','local','ports','option','pick','auto','probeChain','batch','delay']);
 function paintChange(){
  const progress=$('switchProgress');
  progress.hidden=!changing;
- const labels={privacy:'正在切换网络保护…',accelerator:'正在切换加速器优先模式…',chain:'正在应用链路…',activate:'正在切换订阅…',update:'正在更新订阅…',import:'正在导入配置…',apps:'正在应用分流设置…'};
+ const labels={service:'正在配置 TUN 服务…',privacy:'正在切换网络保护…',accelerator:'正在切换加速器优先模式…',chain:'正在应用链路…',activate:'正在切换订阅…',update:'正在更新订阅…',import:'正在导入配置…',apps:'正在应用分流设置…'};
  progress.textContent=changing?tr(labels[changing]):'';
  document.body.classList.toggle('switching',!!changing);
  paintPrivacy();
@@ -1021,17 +1162,18 @@ async function testAll(){
 async function patch(payload){
  await send('/api/ui/settings','PATCH',payload);await refresh();notice(tr('配置已保存'));
 }
+const importNotice=(message,n)=>notice(n?message+' · '+tr('已跳过 {0} 个无效或不兼容的节点',n):message);
 const profilePath=id=>'/api/profiles/'+encodeURIComponent(id);
 async function profileAction(a,id){
  const path=profilePath(id),wasActive=id===profiles.current;
- let changed=a==='activate';
+ let changed=a==='activate',skipped=0;
  if(a==='delete')await send(path,'DELETE');
  else if(a==='activate')await send(path+'/activate');
- else changed=(await send(path+'/update','POST',{}))?.reloaded!==false&&wasActive;
+ else {const result=await send(path+'/update','POST',{});changed=result?.reloaded!==false&&wasActive;skipped=result?.skipped}
  if(a!=='activate')usageFailures.delete(id);
  if(changed){resetTests();groupName=''}
  if(a==='delete')await refresh();
- notice(({delete:tr('配置已删除'),activate:tr('配置已启用'),update:tr('配置已更新')})[a]);
+ importNotice(({delete:tr('配置已删除'),activate:tr('配置已启用'),update:tr('配置已更新')})[a],skipped);
 }
 async function action(a,v){
  if(a==='gameSetup'){if(runtime.protected)return action('security');await action('apps');return routingAction('appMode','games')}
@@ -1054,6 +1196,9 @@ async function action(a,v){
   if(page!=='home'&&page!=='nodes'){model={};groups=[]}
   document.querySelector('main').scrollTop=0;return refresh()}
  if(a==='cancel')return $('modal').close();
+ if(a==='serviceInstall'||a==='serviceRemove')return changeService(a==='serviceInstall');
+ if(a==='retryPrivacy')return startChange('privacy',()=>send('/api/privacy/restore','POST',{confirm:true}));
+ if(a==='forgetPrivacy')return confirmAction(tr('取消自动恢复'),tr('解除后会取消自动恢复，重启内核并恢复原订阅和网络策略。'),()=>startChange('privacy',()=>send('/api/privacy','PUT',{enable:false,confirm:true})));
  if(a==='privacy')return privacyDialog();
  if(a==='blockHttp'&&page==='security'&&!privacy.active&&!changing){
   privacyDraft.blockHttp=!privacyDraft.blockHttp;
@@ -1118,13 +1263,13 @@ async function action(a,v){
  if(a==='activate'||a==='update')return startChange(a,()=>profileAction(a,v));
  if(a==='import'||a==='local'){
   const remote=a==='import';
-  return dialog(remote?tr('添加订阅'):tr('本地配置'),`<label>${tr('名称')}<input name="name" placeholder="${tr('选填')}"></label>`+(remote?`<label>${tr('订阅链接')}<input name="url" type="url" required autocomplete="off" spellcheck="false" placeholder="https://"></label><small>${tr('外部订阅必须使用 HTTPS，仅本机回环地址允许 HTTP')}</small><label class="subscriptionProxy"><input type="checkbox" name="selfProxy">${tr('通过本机 Meow 下载和更新')}</label><small>${tr('遵循当前分流规则，代理不可用时停止下载。')}</small>`:`<label>${tr('选择 YAML 文件')}<input name="file" type="file" accept=".yml,.yaml"></label><label>${tr('或粘贴配置')}<textarea name="content"></textarea></label>`),tr('导入'),async data=>{
+  return dialog(remote?tr('添加订阅'):tr('本地配置'),`<label>${tr('名称')}<input name="name" placeholder="${tr('选填')}"></label>`+(remote?`<label>${tr('订阅链接')}<input name="url" type="url" required autocomplete="off" spellcheck="false" placeholder="https://"></label><small>${tr('外部订阅必须使用 HTTPS，仅本机回环地址允许 HTTP')}</small><label class="subscriptionProxy"><input type="checkbox" name="selfProxy">${tr('通过本机 Meow 下载和更新')}</label><small>${tr('遵循当前分流规则，代理不可用时停止下载。')}</small>`:`<label>${tr('选择配置文件')}<input name="file" type="file" accept=".yml,.yaml,.txt,.conf,.json,.b64"></label><label>${tr('或粘贴配置和节点链接')}<textarea name="content" autocomplete="off" spellcheck="false"></textarea></label><small>${tr('支持 Clash YAML、Base64 和每行一个节点链接。仅包含节点时自动生成选择组。')}</small>`),tr('导入'),async data=>{
    const payload={name:data.get('name').trim(),option:{with_proxy:false}};
    if(remote){const url=new URL(data.get('url'));if(!/^https?:$/.test(url.protocol))throw Error(tr('需要 HTTP 或 HTTPS 链接'));payload.url=url.href;payload.name||=url.hostname;if(data.get('selfProxy'))payload.option.self_proxy=true}
    else{const f=data.get('file');payload.content=f.size?await f.text():data.get('content').trim();if(!payload.content)throw Error(tr('请选择文件或粘贴配置'));payload.name||=f.name||tr('本地配置')}
    startChange('import',async()=>{
-    await send('/api/profiles','POST',payload);
-    notice(tr('已导入，请选择要启用的配置'));
+    const result=await send('/api/profiles','POST',payload);
+    importNotice(tr('已导入，请选择要启用的配置'),result?.skipped);
    });
   });
  }
@@ -1139,8 +1284,12 @@ document.addEventListener('click',e=>{
  if(a==='repository')return void openRelease(true);
  if(a==='release')return void openRelease();
  if(a==='snooze'){updates.snoozed=true;return paintUpdates()}
+ if(a==='tun'&&!tun.enable&&tun.admin===false&&!tun.service)return confirmAction(tr('TUN 服务'),tr('请在设置中安装或修复 TUN 服务'),()=>action('settings'));
  if(a==='tun'||a==='forgetTun')return void switchTun(a==='tun'&&!tun.enable);
  if(tunBusy()&&['privacy','mode','restart','saveApps','applyChain','stopChain','activate','update','ports','option','delete','import','local','proxy'].includes(a))return notice(tr('TUN 正在切换，请稍后再更改内核配置'));
+ if(a==='dnsTest')return void testDns();
+ if(a==='securePick')return void pickSecure();
+ if(a==='previewPair')return void previewDraft();
  if(a==='probeChain')return void probeChain();
  if(a==='delay')return void test(v);
  if(a==='batch')return void testAll();
@@ -1150,7 +1299,11 @@ document.addEventListener('input',e=>{
  if(e.target.id==='privacyDeny')privacyDraft.deny=e.target.value;
  if(e.target.id==='chainSearch'){chainQuery=e.target.value;chainLimit=100;paintChainChoices()}if(e.target.id==='search'){query=e.target.value;limit=200;renderList()}});
 document.addEventListener('change',e=>{
- if(e.target.id==='privacyNode')privacyDraft.node=e.target.value;
+ if(e.target.id==='privacyDns')return chooseDns(e.target);
+ if(e.target.id==='privacyNode'){
+  privacyDraft.node=e.target.value;
+  if($('secureResult'))$('secureResult').textContent=tr('仅测试加密节点，不会切换当前连接。');
+ }
  if(e.target.id==='acceleratorMode')return changeAccelerator(e.target);
  if(e.target.id==='stack'){
  if(runtime.protected){e.target.value=cfg.tun?.stack||'system';return notice(tr('请先在「安全」中关闭本次网络保护'))}
@@ -1180,8 +1333,8 @@ async function poll(){
   }
   const state=await invoke('get_runtime_state',runtimeOptions());
   if(stale())return;
-  if(state.core!==runtime.core||state.coreHealthy!==runtime.coreHealthy||state.protected!==runtime.protected)return void run(refresh);
-  if(state.coreHealthy)$('warning').hidden=true;
+  if(state.core!==runtime.core||state.coreHealthy!==runtime.coreHealthy||state.protected!==runtime.protected||state.restoreError!==runtime.restoreError||state.disconnected!==runtime.disconnected)return void run(refresh);
+  if(state.coreHealthy&&!state.restoreError&&!state.disconnected)$('warning').hidden=true;
   if(page==='home'){
    if(!runtime.protected&&!tunRequest&&!tunBusy()&&tun.accelerator&&['active','mode','error'].some(k=>state.accelerator[k]!==tun.accelerator[k]))return void run(refresh);
    if(state.proxy&&['managed','enabled','pac','server'].some(k=>state.proxy[k]!==sys[k])){

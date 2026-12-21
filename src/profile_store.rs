@@ -1,5 +1,6 @@
-use crate::config::Config;
+use crate::config::{Config, ProxyConfig};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -199,8 +200,9 @@ impl ProfileStore {
             .ok_or("找不到指定配置")?;
         let text = fs::read_to_string(self.root.join("profiles").join(&profile.file))
             .map_err(|e| format!("读取配置失败：{e}"))?;
-        let config: Config = serde_yaml::from_str(&text).map_err(|e| format!("YAML 无效：{e}"))?;
-        validate_config(&config)?;
+        let mut config: Config =
+            serde_yaml::from_str(&text).map_err(|e| format!("YAML 无效：{e}"))?;
+        prepare_profile(&mut config)?;
         Ok((profile, config))
     }
 
@@ -286,11 +288,151 @@ impl ProfileStore {
     }
 }
 
+fn unique_names(nodes: &mut [ProxyConfig]) {
+    let mut used: HashSet<String> = [
+        "global",
+        "direct",
+        "reject",
+        "reject-drop",
+        "pass",
+        "compatible",
+        "meow-select",
+        "meow-chain",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut next = HashMap::new();
+    for (i, node) in nodes.iter_mut().enumerate() {
+        let name = node.name.trim();
+        let base = if name.is_empty() {
+            format!("{} {}", node.proxy_type, i + 1)
+        } else {
+            name.to_owned()
+        };
+        node.name = base.clone();
+        let key = base.to_ascii_lowercase();
+        if !used.insert(key.clone()) {
+            let counter = next.entry(key).or_insert(2);
+            loop {
+                node.name = format!("{base} ({counter})");
+                *counter += 1;
+                if used.insert(node.name.to_ascii_lowercase()) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn no_listener(c: &Config) -> bool {
+    c.port == 0 && c.socks_port == 0 && c.mixed_port.unwrap_or(0) == 0
+}
+
+// Provider payloads often contain no local configuration at all. Inherit at
+// activation, so changing a port never leaves stale listeners or credentials
+// in the saved subscription.
+pub fn inherit_listeners(config: &mut Config, local: &Config) {
+    if !no_listener(config) {
+        return;
+    }
+    config.port = local.port;
+    config.socks_port = local.socks_port;
+    config.mixed_port = local.mixed_port;
+    config.bind_address.clone_from(&local.bind_address);
+    config.allow_lan = local.allow_lan;
+    config.authentication.clone_from(&local.authentication);
+    config
+        .external_controller
+        .clone_from(&local.external_controller);
+    config.secret.clone_from(&local.secret);
+    if config.log_level.is_empty() {
+        config.log_level.clone_from(&local.log_level);
+    }
+}
+
+pub fn prepare_profile(config: &mut Config) -> Result<usize, String> {
+    let mut skipped = 0;
+    if let Some(nodes) = config.proxies.as_mut().filter(|nodes| !nodes.is_empty()) {
+        let bare = config.proxy_groups.as_ref().is_none_or(Vec::is_empty)
+            && config.rules.as_ref().is_none_or(Vec::is_empty)
+            && config.proxy_providers.is_none();
+        for node in &mut *nodes {
+            let kind = node.proxy_type.to_ascii_lowercase();
+            node.proxy_type = match kind.as_str() {
+                "hy2" => "hysteria2".into(),
+                "shadowsocks" => "ss".into(),
+                "https" => {
+                    node.details.insert("tls".into(), true.into());
+                    "http".into()
+                }
+                "socks" => "socks5".into(),
+                _ => kind,
+            };
+            for key in ["password", "username", "psk"] {
+                if let Some(value) = node.details.get_mut(key).filter(|v| v.is_number()) {
+                    *value = value.to_string().into();
+                }
+            }
+            if let Some(p) = node.details.get_mut("port") {
+                if let Some(n) = p.as_str().and_then(|s| s.parse::<u16>().ok()) {
+                    *p = n.into();
+                }
+            }
+        }
+        // Never rewrite references in a rule set or an existing group.
+        if bare {
+            let before = nodes.len();
+            nodes.retain(|n| {
+                matches!(
+                    n.proxy_type.as_str(),
+                    "ss" | "vmess"
+                        | "vless"
+                        | "trojan"
+                        | "socks5"
+                        | "http"
+                        | "hysteria2"
+                        | "anytls"
+                        | "snell"
+                        | "wireguard"
+                        | "masque"
+                )
+            });
+            skipped = before - nodes.len();
+            if nodes.is_empty() {
+                return Err("当前内核不支持列表中的节点协议".into());
+            }
+            // Fail the whole activation if the core rejects a remaining node.
+            // An empty selector must never become an implicit direct route.
+            config.strict = true;
+            unique_names(nodes);
+            config.proxy_groups = Some(vec![crate::config::ProxyGroupConfig {
+                name: "MEOW-SELECT".into(),
+                group_type: "select".into(),
+                proxies: nodes.iter().map(|node| node.name.clone()).collect(),
+                options: Default::default(),
+                url: None,
+                interval: None,
+                exclude_filter: None,
+            }]);
+            config.rules = Some(vec!["MATCH,MEOW-SELECT".into()]);
+        }
+        validate_fields(config)?;
+    } else {
+        validate_config(config)?;
+    }
+    Ok(skipped)
+}
+
 pub fn validate_config(config: &Config) -> Result<(), String> {
-    if config.port == 0 && config.socks_port == 0 && config.mixed_port.unwrap_or(0) == 0 {
+    if no_listener(config) {
         return Err("至少需要配置一个 HTTP、SOCKS 或 mixed 监听端口".into());
     }
-    let mut ports = std::collections::HashSet::new();
+    validate_fields(config)
+}
+
+fn validate_fields(config: &Config) -> Result<(), String> {
+    let mut ports = HashSet::new();
     for port in [
         config.port,
         config.socks_port,

@@ -1,5 +1,5 @@
 #define MyAppName "Clash Meow"
-#define MyAppVersion "0.1.13"
+#define MyAppVersion "0.1.18"
 #define MyAppExeName "clash-meow.exe"
 #define RepoURL "https://github.com/Relic0Star/clash-meow"
 #define PackageDir "clash-meow-windows-x64"
@@ -46,7 +46,22 @@ chinesetraditional.QuitFailed=舊版 Clash Meow 無法結束。請從系統匣�
 english.QuitFailed=Clash Meow is still running. Choose Quit Clash Meow from its tray menu, wait for the core to exit, and retry.
 japanese.QuitFailed=Clash Meow を終了できません。トレイから終了し、コアの停止後に再試行してください。
 
+chinesesimplified.TunService=安装 TUN 服务，允许普通权限开启 TUN 和网络保护（需管理员授权）
+chinesetraditional.TunService=安裝 TUN 服務，允許一般權限啟用 TUN 和網路保護（需要系統管理員授權）
+english.TunService=Install the TUN service for TUN and network protection without running the app as administrator (requires approval)
+japanese.TunService=一般ユーザーで TUN とネットワーク保護を利用するためのサービスをインストール（管理者の承認が必要）
+chinesesimplified.ServiceFailed=TUN 服务未安装。稍后可在「设置」中安装或修复。
+chinesetraditional.ServiceFailed=TUN 服務未安裝。稍後可在「設定」中安裝或修復。
+english.ServiceFailed=The TUN service was not installed. You can install or repair it in Settings.
+japanese.ServiceFailed=TUN サービスをインストールできませんでした。設定からインストールまたは修復できます。
+
+chinesesimplified.RemoveTun=是否同时卸载 TUN 服务？其他使用该服务的 Clash Meow 副本也将失去普通权限支持。
+chinesetraditional.RemoveTun=是否同時移除 TUN 服務？其他使用該服務的 Clash Meow 副本也將失去一般權限支援。
+english.RemoveTun=Also remove the TUN service? Other copies of Clash Meow will lose standard-user TUN support.
+japanese.RemoveTun=TUN サービスも削除しますか？ ほかの Clash Meow でも一般権限で TUN が使えなくなります。
+
 [Tasks]
+Name: "tunservice"; Description: "{cm:TunService}"; Flags: unchecked
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
@@ -99,11 +114,28 @@ begin
   if Code <> 0 then Result := CustomMessage('QuitFailed');
 end;
 
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ServiceCode: Integer;
+begin
+  if (CurUninstallStep <> usUninstall) or UninstallSilent then Exit;
+  if not RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\ClashMeowTun') then Exit;
+  if MsgBox(CustomMessage('RemoveTun'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--service-action remove', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ServiceCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   FileName, Locale: String;
+  ServiceCode: Integer;
 begin
   if CurStep <> ssPostInstall then Exit;
+  if not WizardSilent and WizardIsTaskSelected('tunservice') then
+  begin
+    if not Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--service-action install', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ServiceCode)
+      or (ServiceCode <> 0) then
+      MsgBox(CustomMessage('ServiceFailed'), mbInformation, MB_OK);
+  end;
   FileName := ExpandConstant('{app}\data\language.json');
   if FileExists(FileName) then Exit;
   if ActiveLanguage = 'english' then Locale := 'en'

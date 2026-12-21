@@ -1,0 +1,138 @@
+// Exercise the packaged manager, its Meow core and a second loopback-only
+// Meow listener. All endpoints, subscriptions and credentials are fixtures.
+'use strict';
+const assert=require('node:assert/strict'),http=require('node:http'),net=require('node:net');
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto');
+const {spawn,execFile}=require('node:child_process'),{once}=require('node:events'),sleep=require('node:timers/promises').setTimeout;
+const dir=path.resolve(process.argv[2]||'clash-meow-windows-x64');
+const local='127.0.0.1',b64=s=>Buffer.from(s).toString('base64url');
+async function listen(s){s.listen(0,local);await once(s,'listening');return s.address().port}
+async function free(){const s=net.createServer(),p=await listen(s);await new Promise(r=>s.close(r));return p}
+async function stop(p){if(p&&p.exitCode===null){const done=once(p,'exit');p.kill();await done}}
+(async()=>{
+ const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'meow-formats-'));
+ let remote='',visits=0,app,peer,owned=false,browser;
+ const dest=http.createServer((_,res)=>{visits++;res.writeHead(204);res.end()});
+ const source=http.createServer((_,res)=>res.end(remote));
+ const target=await listen(dest),url='http://127.0.0.1:'+await listen(source)+'/sub';
+ const mixed=await free(),ctl=await free(),apiPort=await free(),ss=await free(),edge=await free();
+ const origin='http://127.0.0.1:'+apiPort,endpoint='http://127.0.0.1:'+target+'/test';
+ const config=path.join(cwd,'config.yaml'),server=path.join(cwd,'server.yaml');
+ const options={cwd,windowsHide:true,stdio:'ignore',env:{...process.env,LOCALAPPDATA:cwd}};
+ async function api(route,method='GET',body){
+  const r=await fetch(origin+'/api/'+route,{method,headers:{'content-type':'application/json'},body:body&&JSON.stringify(body),signal:AbortSignal.timeout(25000)});
+  const text=await r.text();
+  if(!r.ok)throw Error(r.status+' '+text.slice(0,180));return text?JSON.parse(text):null;
+ }
+ const add=data=>api('profiles','POST',{name:'Fixture',...data});
+ const activate=id=>api('profiles/'+id+'/activate','POST');
+ const select=async name=>{
+  await api('core/groups/MEOW-SELECT/select','PUT',{name});
+  assert.equal((await api('core/groups/MEOW-SELECT/selection')).now,name);
+ };
+ const check=async names=>{
+  const {proxies}=await api('core/proxies');
+  const group=proxies['MEOW-SELECT'];assert(group);
+  assert.deepEqual(group.all.map(n=>n.name||n),names);
+  for(const name of names){assert(proxies[name],name);await select(name)}
+  assert.equal((await api('core/rules')).rules.at(-1).proxy,'MEOW-SELECT');
+  assert.equal((await api('clash-info')).mixed_port,mixed);
+ };
+ try{
+  fs.writeFileSync(config,JSON.stringify({'mixed-port':mixed,'external-controller':local+':'+ctl,mode:'rule',tun:{enable:false,'auto-route':false},rules:['MATCH,REJECT']}));
+  fs.writeFileSync(server,JSON.stringify({'mixed-port':edge,'allow-lan':false,listeners:[{name:'SS',type:'shadowsocks',listen:local,port:ss,cipher:'aes-256-gcm',password:'test:only',udp:false}],rules:['DST-PORT,'+target+',DIRECT','MATCH,REJECT']}));
+  peer=spawn(path.join(dir,'meow.exe'),['-f',server],options);
+  app=spawn(path.join(dir,'clash-meow.exe'),['--headless','--config',config,'--api-port',String(apiPort)],options);
+  for(let n=0;n<80;n++){try{if((await api('clash-info')).mixed_port===mixed){owned=true;break}}catch{}await sleep(100)}
+  assert(owned);assert.equal(peer.exitCode,null);await api('core/start','POST');
+  const id='0d93beef-fa11-4000-9abc-a0b1c2d3e4f5',pbk=Buffer.alloc(32,5).toString('base64url');
+  const vm=b64(JSON.stringify({v:'2',ps:'VM',add:local,port:'443',id,aid:'0',net:'ws',path:'/stream',host:'node.invalid',tls:'tls'}));
+  const lines=[
+   'ss://'+b64('aes-256-gcm:test:only')+'@127.0.0.1:'+ss+'#SS',
+   'ss://'+b64('aes-256-gcm:test:only@127.0.0.1:'+ss)+'#SS',
+   'http://127.0.0.1:'+edge+'#HTTP','socks5://127.0.0.1:'+edge+'#SOCKS',
+   'https://user:p%40ss@127.0.0.1:443#HTTPS','vmess://'+vm,
+   'vless://'+id+'@127.0.0.1:443?security=tls&sni=node.invalid&type=grpc&serviceName=svc#VL',
+   'vless://'+id+'@127.0.0.1:443?security=reality&fp=chrome&pbk='+pbk+'&sid=1234&sni=node.invalid&flow=xtls-rprx-vision#Reality',
+   'trojan://t%40p@127.0.0.1:443?type=ws&path=%2Fhello&sni=node.invalid#Trojan',
+   'hy2://test@127.0.0.1:443/?sni=node.invalid#HY2',
+   'anytls://test@127.0.0.1:443?sni=node.invalid#AnyTLS',
+   'socks5://[::1]:1234#%E6%B5%8B%E8%AF%95%20%2B',
+   'tuic://unsupported@127.0.0.1:443','ss://bad','trojan://example@127.0.0.1:443?allowInsecure=1'
+  ];
+  const raw='# test\r\n'+lines.join('\r\n')+'\r\n';
+  remote=b64(raw).match(/.{1,57}/g).join('\n');
+  const imported=await add({url}),uid=imported.id.id;assert.equal(imported.skipped,3);
+  await activate(uid);
+  const names=['SS','SS (2)','HTTP','SOCKS','HTTPS','VM','VL','Reality','Trojan','HY2','AnyTLS','测试 +'];
+  await check(names);
+  console.log('PASS real core loaded and selected',names.length,'URI fixtures including IPv6 and duplicate names');
+  for(const name of names.slice(0,4)){
+   await select(name);
+   const before=visits;
+   const sample=await api('core/proxies/'+encodeURIComponent(name)+'/delay?timeout=3500&url='+encodeURIComponent(endpoint));
+   assert(Number.isFinite(sample.delay));assert(visits>before);
+   const count=visits;
+   await require('node:util').promisify(execFile)('curl.exe',['--disable','-fsS','--max-time','4','--noproxy','','--proxy','http://127.0.0.1:'+mixed,endpoint],{windowsHide:true,stdio:'ignore'});
+   assert(visits>count);
+  }
+  console.log('PASS loopback latency and requests through SS (both encodings), HTTP and SOCKS5');
+  remote=raw;
+  const update=()=>api('profiles/'+uid+'/update','POST',{});
+  const same=await update();assert.equal(same.reloaded,false);assert.equal(same.skipped,3);
+  const saved=fs.readFileSync(config,'utf8');
+  for(const invalid of ['tuic://test@127.0.0.1:443','ss://bad','<html>failure</html>','proxies: []','vmess://bad\nmixed-port: 2333']){
+   remote=invalid;await assert.rejects(update(),/400/);assert.equal(fs.readFileSync(config,'utf8'),saved);
+  }
+  assert.equal((await api('core/groups/MEOW-SELECT/selection')).now,'SOCKS');
+  console.log('PASS unchanged update, rejected bad refresh and preserved selection');
+  remote='proxies: [{name: broken, type: ss, server: 127.0.0.1, port: 1, cipher: invalid, password: test}]';
+  await assert.rejects(update(),/恢复/);assert.equal(fs.readFileSync(config,'utf8'),saved);
+  console.log('PASS invalid adapter rejected by strict core and previous profile retained');
+  const ec=()=>crypto.generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+  const key=type=>ec()[type+'Key'].export({type:type==='private'?'pkcs8':'spki',format:'der'}).toString('base64');
+  const base={server:local,port:'443'};
+  const nodes=[{...base,type:'hy2',name:'HY',password:'test'},{...base,type:'snell',name:'Snell',version:3,psk:'local-test'},
+   {...base,type:'WireGuard',name:'WG',ip:'10.7.0.2','private-key':crypto.randomBytes(32).toString('base64'),'public-key':crypto.randomBytes(32).toString('base64')},
+   {...base,type:'masque',name:'MASQUE',ip:'10.8.0.2','private-key':key('private'),'public-key':key('public')},
+   {...base,type:'tuic',name:'Unavailable'}];
+  remote=JSON.stringify({proxies:nodes});
+  assert.equal((await update()).skipped,1);
+  await check(['HY','Snell','WG','MASQUE']);
+  console.log('PASS provider-only YAML, Snell, WireGuard, MASQUE and hy2 alias loaded and selected');
+  const extras=[
+   'ss://aes-128-gcm:local@127.0.0.1:443/?plugin=v2ray-plugin%3Btls%3Bhost%3Dexample.test#Plugin',
+   'ss://2022-blake3-aes-128-gcm:'+encodeURIComponent(crypto.randomBytes(16).toString('base64'))+'@127.0.0.1:443#SS2022',
+   ...['ws','h2','httpupgrade'].map(t=>'vless://'+id+'@127.0.0.1:443?type='+t+'&security=tls&host=node.invalid&path=%2Fstream&sni=node.invalid#'+t),
+   'hysteria2://test@127.0.0.1:443?pinSHA256='+'ab'.repeat(32)+'#Pinned'
+  ];
+  const extra=await add({content:extras.join('\n')});assert.equal(extra.skipped,0);
+  await activate(extra.id.id);await check(['Plugin','SS2022','ws','h2','httpupgrade','Pinned']);
+  console.log('PASS built-in SS plugin, SS2022, VLESS WS/H2/HTTPUpgrade and pinned Hysteria2 loaded and selected');
+  const inline=await add({content:'\uFEFF'+raw});assert.equal(inline.skipped,3);
+  await api('profiles/save','POST',{uid:inline.id.id,file_data:b64(lines[2])});
+  await activate(inline.id.id);await check(['HTTP']);
+  const start=performance.now();
+  const large=await add({content:Array.from({length:3000},()=>lines[2]).join('\n')});
+  assert.equal(large.skipped,0);
+  console.log('PASS local paste, Base64 edit and 3000 duplicate names imported in',Math.round(performance.now()-start),'ms');
+  if(process.argv.includes('--ui')){
+   browser=await require('playwright').chromium.launch({channel:'msedge',headless:true});
+   const page=await browser.newPage();page.setDefaultTimeout(10000);
+   await page.route('**/api/updates/check',r=>r.fulfill({json:{available:false}}));
+   await page.goto(origin);await page.click('nav [data-action=profiles]');await page.click('[data-action=local]');
+   await page.fill('textarea[name=content]',raw);
+   await page.click('#confirm');
+   await page.getByText(/已跳过 3 个/).first().waitFor();
+   console.log('PASS Edge pasted links and skip notice');
+  }
+  await stop(peer);peer=null;
+  await assert.rejects(api('core/proxies/HTTP/delay?timeout=1000&url='+encodeURIComponent(endpoint)));
+  console.log('PASS listener shutdown prevents access, no direct fallback');
+ }finally{
+  await browser?.close();if(owned)await api('core/stop','POST').catch(()=>{});
+  await stop(app);await stop(peer);dest.close();source.close();
+  assert.equal(path.dirname(cwd),path.resolve(os.tmpdir()));assert.match(path.basename(cwd),/^meow-formats-[a-z0-9]+$/i);
+  fs.rmSync(cwd,{recursive:true,force:true,maxRetries:4});
+ }
+})().catch(e=>{console.error(e.stack);process.exitCode=1});

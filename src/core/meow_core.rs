@@ -109,6 +109,8 @@ pub struct MeowCore {
     state: Status,
     path: Option<PathBuf>,
     child: Option<Child>,
+    #[cfg(windows)]
+    lease: Option<crate::api::service::Lease>,
     // Never reuse a socket across different child processes, even at the same address.
     controller: Option<reqwest::Client>,
     runtime_file: Option<crate::app_routing::RuntimeFile>,
@@ -122,6 +124,8 @@ impl MeowCore {
             state: Status::Stopped,
             path: None,
             child: None,
+            #[cfg(windows)]
+            lease: None,
             controller: None,
             runtime_file: None,
             last_error: None,
@@ -137,12 +141,45 @@ impl MeowCore {
         core
     }
 
+    #[cfg(windows)]
+    pub(crate) fn attach(&mut self, lease: crate::api::service::Lease) -> Result<()> {
+        self.controller = Some(
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(5))
+                .build()?,
+        );
+        self.lease = Some(lease);
+        self.last_error = None;
+        self.state = Status::Running;
+        Ok(())
+    }
+    #[cfg(windows)]
+    pub(crate) fn lease(&self) -> Option<&crate::api::service::Lease> {
+        self.lease.as_ref()
+    }
+    #[cfg(windows)]
+    pub(crate) fn managed(&self) -> bool {
+        self.lease.is_some()
+    }
+    #[cfg(windows)]
+    pub(crate) fn child(&self) -> Option<&Child> {
+        self.child.as_ref()
+    }
     pub async fn start(
         &mut self,
         config: &Config,
         config_path: &Path,
         private_yaml: Option<&str>,
     ) -> Result<(), Error> {
+        #[cfg(windows)]
+        if self.managed() {
+            if self.status() == Status::Running {
+                return Ok(());
+            }
+            self.stop().await?;
+        }
         if let Some(child) = self.child.as_mut() {
             if child.try_wait()?.is_none() {
                 self.state = Status::Running;
@@ -231,6 +268,10 @@ impl MeowCore {
     }
 
     pub async fn stop(&mut self) -> Result<(), Error> {
+        #[cfg(windows)]
+        if let Some(lease) = self.lease.take() {
+            lease.close().await;
+        }
         if let Some(child) = self.child.as_mut() {
             if child.try_wait()?.is_none() {
                 child
@@ -250,6 +291,11 @@ impl MeowCore {
     }
 
     pub fn status(&mut self) -> Status {
+        #[cfg(windows)]
+        if self.lease.as_ref().is_some_and(|lease| !lease.alive()) {
+            self.state = Status::Error;
+            self.last_error = Some("TUN 服务连接已断开，请检查网络保护状态".into());
+        }
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
                 Ok(None) => Status::Running,

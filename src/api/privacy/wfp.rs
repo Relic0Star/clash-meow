@@ -262,8 +262,8 @@ mod tests {
             // The handle remains open with zero filters. Exercise the
             // manager's failed-child state without committing a host policy.
             let guard = super::super::Guard::default();
-            *guard.0.lock().unwrap() = Some(super::super::Active {
-                _session: session,
+            *guard.session.lock().unwrap() = Some(super::super::Active {
+                _session: Some(session),
                 node: "test".into(),
                 ready: false,
                 blocked: 0,
@@ -274,7 +274,7 @@ mod tests {
                 guard.check_idle().unwrap_err().0,
                 axum::http::StatusCode::CONFLICT
             );
-            guard.0.lock().unwrap().take();
+            guard.session.lock().unwrap().take();
             assert!(guard.check_idle().is_ok());
         }
     }

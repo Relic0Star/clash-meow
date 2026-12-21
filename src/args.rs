@@ -8,6 +8,15 @@ pub struct Args {
     #[cfg(windows)]
     #[arg(long, hide = true)]
     pub quit_for_install: Option<PathBuf>,
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    pub tun_worker: Option<String>,
+    #[cfg(windows)]
+    #[arg(long, hide=true,value_parser=["install","remove"])]
+    pub service_action: Option<String>,
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    pub service_owner: Option<String>,
     /// Path to the configuration file
     #[arg(short, long)]
     pub config: Option<PathBuf>,

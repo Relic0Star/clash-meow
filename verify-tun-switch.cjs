@@ -20,7 +20,9 @@ async function free(){const s=net.createServer().listen(0,'127.0.0.1');await onc
  let owned=false;
  try{
   for(let i=0;i<80;i++){try{if((await api('clash-info')).mixed_port===mixed){owned=true;break}}catch{}await sleep(100)}
-  assert(owned);await api('core/start','POST');assert((await api('core/tun')).admin);
+  assert(owned);await api('core/start','POST');
+  const service=process.argv.includes('--service'),rights=await api('core/tun');
+  if(service){assert.equal(rights.admin,false);assert.equal(rights.service,true)}else assert(rights.admin);
   const initial=(await api('profiles')).current,second=(await api('profiles','POST',{name:'Fake',content:other})).id.id;
   const toggle=async enable=>{const t=performance.now();assert.equal((await api('core/tun','PUT',{enable})).enable,enable);return +(performance.now()-t).toFixed(1)};
   const cold=await toggle(true),switches=[];

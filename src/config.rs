@@ -13,6 +13,8 @@ fn enabled() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
     #[serde(default = "enabled", rename = "unified-delay", alias = "unified_delay")]
     pub unified_delay: bool,
     #[serde(
@@ -105,6 +107,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            strict: false,
             unified_delay: true,
             tcp_concurrent: true,
             vision_preconnect: true,
@@ -214,6 +217,7 @@ impl Default for TunConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyConfig {
+    #[serde(default)]
     pub name: String,
     #[serde(rename = "type")]
     pub proxy_type: String,

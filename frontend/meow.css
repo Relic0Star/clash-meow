@@ -225,3 +225,10 @@ aside{min-height:0;overflow-y:auto}
 }
 @media(max-height:660px){nav button{padding-block:8px}.brand{margin-bottom:14px}}
 .subscriptionProxy{display:flex;align-items:center;gap:9px}.subscriptionProxy input{width:17px;height:17px;accent-color:var(--accent);margin:0}
+
+.pairCheck{border-top:1px solid var(--line);padding:13px 0;display:flex;align-items:center;gap:10px 15px;flex-wrap:wrap}.pairCheck small{margin:0;flex:1 1 165px;line-height:1.6}.pairCheck button,.secureSpeed button{color:var(--accent);font-weight:600;background:var(--pale);border-color:#cce7df}.secureSpeed small{font-variant-numeric:tabular-nums}
+
+.securityPage .dnsChoice>.dnsControls{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 8px;align-items:center;flex:1 1 320px;max-width:100%;min-width:0}
+.dnsControls #privacyDns{width:100%;min-width:0;font-variant-numeric:tabular-nums}
+#dnsTest{color:var(--accent);background:var(--pale);border-color:#cce7df;font-weight:600}
+#dnsResult{grid-column:1/-1;margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}

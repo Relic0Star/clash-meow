@@ -1,7 +1,11 @@
 mod accelerator;
+mod links;
 mod live_reload;
+mod preview;
 mod privacy;
 mod regions;
+#[cfg(windows)]
+pub(crate) mod service;
 mod transport;
 use crate::core::meow_core::{MeowCore, Status};
 use crate::normalize_core_config;
@@ -16,6 +20,7 @@ use axum::{
     routing::{any, get},
     Json, Router,
 };
+pub(crate) use privacy::remembered_protection;
 use serde::Deserialize;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
@@ -63,7 +68,7 @@ impl ApiServer {
             let _ = profiles.create("默认配置", initial_yaml);
         }
         Self {
-            privacy: Default::default(),
+            privacy: Arc::new(privacy::Guard::load(&config_path)),
             accelerator: Arc::new(accelerator::Guard::load(&config_path)),
             regions: Default::default(),
             tun: Arc::new(crate::tun_state::TunState::load(&config_path)),
@@ -97,6 +102,12 @@ impl ApiServer {
         // Startup belongs to the manager. Closing the UI during its first
         // navigation must not cancel launch or leave a saved TUN unrestored.
         let state = self.app_state();
+        if privacy::remembered_protection(&state.config_path) {
+            if privacy::restore(&state).await.is_ok() && crate::updates::resume_proxy() {
+                let _ = restore_idle_proxy(&state).await;
+            }
+            return;
+        }
         let (_, result) = tokio::join!(self.warm_saved_adapter(), launch_core(&state, false));
         if let Err((_, message)) = result {
             eprintln!("Meow startup: {message}");
@@ -268,6 +279,10 @@ impl ApiServer {
                 "/api/proxy-chain",
                 get(get_proxy_chain).put(update_proxy_chain),
             )
+            .route(
+                "/api/proxy-chain/preview",
+                axum::routing::post(preview::compare),
+            )
             .route("/api/running-apps", get(running_apps))
             .route("/api/game-adapters", get(accelerator::adapters))
             .route("/api/state", get(get_state))
@@ -280,7 +295,20 @@ impl ApiServer {
             .route("/api/logs", get(get_logs))
             .route("/api/logs/clear", axum::routing::post(clear_logs))
             .route("/api/core/tun", get(tun_status).put(toggle_tun))
+            .route(
+                "/api/tun-service",
+                get(service::status).put(service::configure),
+            )
             .route("/api/privacy", get(privacy::status).put(privacy::update))
+            .route("/api/privacy/restore", axum::routing::post(privacy::retry))
+            .route(
+                "/api/privacy/dns",
+                axum::routing::put(privacy::resolver::change),
+            )
+            .route(
+                "/api/privacy/dns/test",
+                axum::routing::post(privacy::resolver::test),
+            )
             .route(
                 "/api/core/accelerator",
                 axum::routing::put(accelerator::update),
@@ -345,6 +373,9 @@ async fn finish_config_writes(
                 "/api/ui/settings"
                     | "/v1/config"
                     | "/api/privacy"
+                    | "/api/privacy/restore"
+                    | "/api/privacy/dns"
+                    | "/api/tun-service"
                     | "/api/app-routing"
                     | "/api/core/reload"
                     | "/api/core/accelerator"
@@ -718,7 +749,7 @@ fn tun_response(state: &AppState, enabled: bool) -> Json<serde_json::Value> {
     let progress = state.tun.snapshot();
     Json(serde_json::json!({
         "protected":state.privacy.active(),
-        "enable":enabled,"admin":elevated(),"supported":cfg!(windows),
+        "enable":enabled,"admin":elevated(),"service":service::available(),"supported":cfg!(windows),
         "saved":progress.saved,"pending":progress.pending,"error":progress.error,
         "accelerator":state.accelerator.snapshot()
     }))
@@ -797,16 +828,24 @@ async fn suspend_tun(state: &AppState) -> Result<bool, ApiError> {
     {
         return Ok(false);
     }
-    set_tun(state, false).await?;
+    if !state.meow.lock().await.managed() {
+        set_tun(state, false).await?;
+    }
     Ok(true)
 }
 
 async fn set_tun(state: &AppState, enable: bool) -> Result<(), ApiError> {
     if enable && !elevated() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "请从托盘退出 Clash Meow，再右键以管理员身份运行后开启虚拟网卡。".into(),
-        ));
+        if !service::available() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "请在设置中安装或修复 TUN 服务".into(),
+            ));
+        }
+        return service::enable(state).await;
+    }
+    if !enable && state.meow.lock().await.managed() {
+        return start_and_verify(state, true).await;
     }
     let mut tun = state.config.read().await.tun.clone().unwrap_or_default();
     tun.enable = enable;
@@ -983,6 +1022,9 @@ async fn ui_runtime(
     });
     if state.privacy.active() {
         result["protected"] = true.into();
+        result["disconnected"] = state.privacy.disconnected(&state).await.into();
+    } else if let Some(error) = state.privacy.error() {
+        result["restoreError"] = error.into();
     }
     if query.overview {
         let priority = state.accelerator.snapshot();
@@ -1249,7 +1291,7 @@ async fn update_profile(
     }
     let response = fetch_subscription(&state, &url, Some(&options)).await?;
     let usage = crate::subscription::Usage::from_headers(response.headers(), &url);
-    let text = parse_subscription_response(response).await?;
+    let (text, skipped) = normalize_profile(parse_subscription_response(response).await?).await?;
     let _guard = state.config_change.lock().await;
     let current = state
         .profiles
@@ -1271,17 +1313,20 @@ async fn update_profile(
             .save_usage(&id, &url, usage)
             .map_err(internal_error)?;
         return Ok(Json(
-            serde_json::json!({"status":"success","id":id,"reloaded":false}),
+            serde_json::json!({"status":"success","id":id,"reloaded":false,"skipped":skipped}),
         ));
     }
-    let (text, config) = parse_profile(text).await?;
+    let (text, config, omitted) = parse_profile(text).await?;
+    let skipped = skipped + omitted;
     let save = || state.profiles.save_download(&current, &text, &saved, usage);
     if current.active {
         apply_with_commit(&state, config, ConfigSource::Profile, save).await?;
     } else {
         save().map_err(internal_error)?;
     }
-    Ok(Json(serde_json::json!({"status":"success","id":id})))
+    Ok(Json(
+        serde_json::json!({"status":"success","id":id,"skipped":skipped}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1296,7 +1341,9 @@ async fn save_profile_content(
     State(state): State<AppState>,
     Json(payload): Json<SaveProfileContent>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let (file_data, config) = parse_profile(payload.file_data.unwrap_or_default()).await?;
+    let (text, skipped) = normalize_profile(payload.file_data.unwrap_or_default()).await?;
+    let (file_data, config, omitted) = parse_profile(text).await?;
+    let skipped = skipped + omitted;
     let _guard = state.config_change.lock().await;
     let profiles = state.profiles.list().map_err(internal_error)?;
     let profile = if let Some(id) = payload.uid.or(payload.id) {
@@ -1316,7 +1363,9 @@ async fn save_profile_content(
     } else {
         save().map_err(internal_error)?;
     }
-    Ok(Json(serde_json::json!({"status":"valid","errors":[]})))
+    Ok(Json(
+        serde_json::json!({"status":"valid","errors":[],"skipped":skipped}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1341,49 +1390,35 @@ async fn parse_subscription_response(
         ));
     }
     let bytes = transport::read_body(response).await?;
-    let text = String::from_utf8_lossy(&bytes)
-        .trim_start_matches('\u{feff}')
-        .to_owned();
-    // An encoded subscription never contains YAML key separators or comments.
-    if text.contains(':') || text.trim_start().starts_with('#') {
-        return Ok(text);
-    }
-    use base64::{
-        engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
-        Engine,
-    };
-    let encoded: Vec<_> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let url_safe = encoded.iter().any(|b| matches!(*b, b'-' | b'_'));
-    let engine = match (url_safe, encoded.ends_with(b"=")) {
-        (true, true) => URL_SAFE,
-        (true, false) => URL_SAFE_NO_PAD,
-        (false, true) => STANDARD,
-        (false, false) => STANDARD_NO_PAD,
-    };
-    match engine.decode(encoded) {
-        Ok(decoded) => String::from_utf8(decoded).map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                "订阅响应不是有效的 UTF-8/YAML 或 Base64 配置".into(),
-            )
-        }),
-        Err(_) => Ok(text),
-    }
+    String::from_utf8(bytes).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "订阅内容不是有效的 UTF-8 文本".into(),
+        )
+    })
 }
 
-// Parsing large YAML on a controller worker can stall other API requests.
-// Move the string into the blocking pool and return it without cloning.
-async fn parse_profile(text: String) -> Result<(String, crate::config::Config), ApiError> {
+async fn normalize_profile(text: String) -> Result<(String, usize), ApiError> {
+    tokio::task::spawn_blocking(move || links::normalize(text))
+        .await
+        .map_err(internal_error)?
+}
+
+async fn parse_profile(text: String) -> Result<(String, crate::config::Config, usize), ApiError> {
     tokio::task::spawn_blocking(move || {
-        let config: crate::config::Config = serde_yaml::from_str(&text).map_err(|error| {
+        let mut config: crate::config::Config = serde_yaml::from_str(&text).map_err(|error| {
+            let at = error
+                .location()
+                .map(|pos| format!("（第 {} 行，第 {} 列）", pos.line(), pos.column()))
+                .unwrap_or_default();
             (
                 StatusCode::BAD_REQUEST,
-                format!("订阅内容不是有效的 Clash YAML：{error}"),
+                format!("无法识别订阅格式{at}，请提供 Clash YAML 或节点分享链接"),
             )
         })?;
-        crate::profile_store::validate_config(&config)
+        let omitted = crate::profile_store::prepare_profile(&mut config)
             .map_err(|error| (StatusCode::BAD_REQUEST, format!("订阅配置无效：{error}")))?;
-        Ok((text, config))
+        Ok((text, config, omitted))
     })
     .await
     .map_err(internal_error)?
@@ -1421,7 +1456,9 @@ async fn import_profile(
             "需要提供订阅链接或本地配置路径".into(),
         ));
     };
-    let (text, _) = parse_profile(text).await?;
+    let (text, skipped) = normalize_profile(text).await?;
+    let (text, _, omitted) = parse_profile(text).await?;
+    let skipped = skipped + omitted;
     let name = payload.name.unwrap_or_else(|| "导入配置".into());
     let _guard = state.config_change.lock().await;
     let id = state
@@ -1436,7 +1473,7 @@ async fn import_profile(
         .map_err(internal_error)?;
     let id = profile_summary(id);
     Ok(Json(
-        serde_json::json!({"status":"success","id":id,"name":id.name}),
+        serde_json::json!({"status":"success","id":id,"name":id.name,"skipped":skipped}),
     ))
 }
 
@@ -1616,6 +1653,7 @@ async fn apply_with_commit(
         config.core_path = local.core_path.clone();
         if matches!(source, ConfigSource::Profile) {
             config.vision_preconnect = local.vision_preconnect;
+            crate::profile_store::inherit_listeners(&mut config, &local);
         }
         if config.tun.is_none() {
             config.tun = local.tun.clone();
@@ -1844,6 +1882,16 @@ async fn controller_request(
     method: reqwest::Method,
     path: &str,
 ) -> Result<reqwest::RequestBuilder, ApiError> {
+    {
+        let mut core = state.meow.lock().await;
+        if core.managed() {
+            let client = core.controller().ok_or((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "TUN 服务连接已断开，请检查网络保护状态".into(),
+            ))?;
+            return Ok(core.lease().unwrap().request(&client, method, path));
+        }
+    }
     let config = state.config.read().await;
     let controller = config
         .external_controller
@@ -2180,7 +2228,7 @@ async fn get_proxy_chain(
     // The chain file is published atomically. A page read must not queue behind Wintun.
     let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
     let config = state.config.read().await;
-    Ok(Json(chain.view(&config)))
+    Ok(Json(preview::view(&chain, &config)))
 }
 
 // Verify the ordered route before restoring system integration. A missing or
@@ -2237,7 +2285,7 @@ async fn update_proxy_chain(
                 next.validate(&config)
                     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
             }
-            next.view(&config)
+            preview::view(&next, &config)
         };
         if previous == next {
             return Ok(Json(view));

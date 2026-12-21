@@ -34,6 +34,8 @@ node verify-app-routing.cjs
 .\verify-subscription.ps1
 ```
 
+运行 `node verify-protocols.cjs <解压目录> --ui` 可验证逐行链接、Base64 和纯节点订阅。测试使用本机回环服务和两个独立 Meow 实例，检查内核加载与切换、SS/HTTP/SOCKS5 请求及测速、异常更新回滚、重名批量导入和界面提示。省略 `--ui` 可跳过 Edge 检查。Snell、WireGuard、MASQUE 等只检查加载和切换，无需外部服务器。
+
 订阅测试也可直接运行 `node verify-config.cjs <解压目录>`。它使用本机 HTTP 服务模拟订阅，检查 DNS 和策略组字段、重复或已占用的端口、活动订阅保护、更新失败回滚、下载选项保留和清除订阅地址。无需提供真实订阅，也不会启用系统代理或 TUN。
 
 安装好 Node.js 的 Playwright 模块和 Microsoft Edge 后，可运行 `node verify-preferences.cjs`。该脚本使用独立的本机管理端口，检查四种语言、偏好持久化、启动检查和更新提示。添加 `--live` 时请显式传入程序目录，例如 `node verify-preferences.cjs clash-meow-windows-x64 --live`，以同时验证 GitHub 发布接口。
@@ -133,3 +135,15 @@ Windows 每个工作线程复用连接表缓冲区，每次新流仍从系统读
 运行 `node verify-config.cjs <解压目录> --tls` 可使用 Git for Windows 附带的 OpenSSL（或 OPENSSL 环境变量指定的路径）生成一次性自签证书，检查证书拒绝、订阅重定向与大小限制、代理请求和界面数据脱敏。证书仅存于临时测试目录，不安装到系统。
 
 运行 `cargo test --locked --target x86_64-pc-windows-msvc api::privacy -- --include-ignored`，需管理员权限及已生成的 `release-windows/meow.exe`。专项测试仅在 Windows 过滤平台事务中添加两组过滤器然后回滚，不提交规则。Meow 使用 `-t` 离线验证隔离配置。运行 `node verify-privacy.cjs <解压目录>` 测试节点筛选、DNS 上游检查、同源和确认校验，以及 Edge 中模拟的启动、故障和解除流程。整机断网和实际 DNS 出站验证需在具备本地恢复手段的隔离 Windows 环境完成。
+
+运行 `node verify-dns.cjs <解压目录>` 验证加密 DNS 默认值、地址白名单、配置隔离和重启持久化。加上 `--live` 时，管理器和独立 Meow 内核逐一使用 8 个 DoH 地址查询 example.com，内核分别检查 A 和 AAAA。只监听本机回环，不切换系统 DNS 或 TUN。界面选项、测试按钮及保护确认信息由 `verify-privacy.cjs` 覆盖。
+
+域名兼容性测试使用 `cargo test --locked --target x86_64-pc-windows-msvc api::privacy -- --include-ignored --test-threads=1 --nocapture`。其中 `live_public_doh` 通过默认的阿里云 DoH 实际查询 `example.com` 的 A 与 AAAA 记录。可设置 `MEOW_CHECK_PROFILE` 指向本地配置以逐个离线校验候选节点。该选项使用占位 IP 和临时配置执行 `meow -t`，只打印候选和通过数量，不连接节点。未设置时跳过本地配置检查。
+
+## 加密节点优选与双跳试测
+
+`cargo test --locked --target x86_64-pc-windows-msvc api::preview -- --include-ignored` 使用随包 Meow、两个仅绑定回环的加密监听器和本地 HTTP 204 响应检查双跳、单跳及入口故障。正式试测地址固定为 HTTPS。`node verify-privacy.cjs <解压目录>` 使用模拟耗时检查优选、取消、失败保留原选择、双跳试测与编辑后结果失效。两项测试均不改系统代理或启用整机过滤。
+
+## Windows 服务验证
+
+运行 `cargo test --locked --target x86_64-pc-windows-msvc api::service` 检查 IPC 身份验证、重复连接、请求大小限制、控制器凭据隔离及配置校验。通过设置安装服务后，从普通权限终端运行 `node verify-tun-switch.cjs <解压目录> --service`。测试断言管理器没有管理员权限，使用独立测试网卡，不设置默认路由和 DNS 劫持。测试完成后可在设置中卸载服务。更换内核或驱动时，需同步核对并更新 `src/api/service/windows.rs` 中的文件摘要和 Wintun 校验值。

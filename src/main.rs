@@ -30,6 +30,20 @@ use ui::webview;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     #[cfg(windows)]
+    if let Some(owner) = args.tun_worker {
+        return api::service::dispatch(owner).map_err(Into::into);
+    }
+    #[cfg(windows)]
+    if let Some(action) = args.service_action {
+        std::process::exit(
+            if api::service::manage(action == "install", args.service_owner).is_ok() {
+                0
+            } else {
+                1
+            },
+        );
+    }
+    #[cfg(windows)]
     if let Some(target) = args.quit_for_install.as_deref() {
         std::process::exit(installer::close_for_setup(target));
     }
@@ -156,7 +170,11 @@ fn relaunch_for_saved_tun(config: &std::path::Path) -> bool {
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     };
-    if unsafe { IsUserAnAdmin().as_bool() } || !tun_state::TunState::load(config).snapshot().saved {
+    if unsafe { IsUserAnAdmin().as_bool() }
+        || api::service::installed()
+        || (!tun_state::TunState::load(config).snapshot().saved
+            && !api::remembered_protection(config))
+    {
         return false;
     }
     let Ok(exe) = std::env::current_exe() else {

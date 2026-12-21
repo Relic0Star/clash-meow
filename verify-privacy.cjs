@@ -39,8 +39,11 @@ async function coldProfile(dir,cwd,controller){
  const mixed=await port(),controller=await port(),manager=await port(),origin='http://127.0.0.1:'+manager;
  const file=path.join(cwd,'config.yaml');
  const tls={name:'Verified',type:'trojan',server:'192.0.2.21',port:443,password:'fixture-pass',sni:'test.invalid'};
+ const domain={name:'Domain',type:'vless',server:'node.example.com',port:443,tls:true,'skip-cert-verify':false,
+  uuid:'0d93beef-fa11-4000-9abc-a0b1c2d3e4f5',servername:'test.invalid',flow:'xtls-rprx-vision','client-fingerprint':'chrome',
+  'reality-opts':{'public-key':'hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo','short-id':'1234','support-x25519mlkem768':true}};
  const fixture={'mixed-port':mixed,'external-controller':'127.0.0.1:'+controller,mode:'rule',tun:{enable:false,'auto-route':false},
-  proxies:[tls,{...tls,name:'NoVerify','skip-cert-verify':true},{name:'Plain',type:'socks5',server:'127.0.0.1',port:12345}],
+  proxies:[tls,domain,{...domain,name:'UnverifiedDomain','skip-cert-verify':true},{...domain,name:'InvalidDomain',server:'host.local'},{...tls,name:'NoVerify','skip-cert-verify':true},{name:'Plain',type:'socks5',server:'127.0.0.1',port:12345}],
   dns:{enable:true,nameserver:['https://1.1.1.1/dns-query'],fallback:['192.0.2.1']},rules:['MATCH,REJECT']};
  fs.writeFileSync(file,JSON.stringify(fixture));
  const proc=spawn(path.join(dir,'clash-meow.exe'),['--headless','--api-port',String(manager),'--config',file],{cwd,windowsHide:true,stdio:'ignore',env:{...process.env,LOCALAPPDATA:cwd}});
@@ -51,7 +54,25 @@ async function coldProfile(dir,cwd,controller){
   assert(owned);
   await coldProfile(dir,cwd,await port());
   const before=fs.readFileSync(file,'utf8'),info=await (await api('privacy')).json();
-  assert.deepEqual(info.nodes,[{name:'Verified',type:'trojan'}]);assert.equal(info.excluded,2);
+  assert.equal(info.saved,false);
+  const serviceStatus=await (await api('tun-service')).json();
+  assert.equal(typeof serviceStatus.installed,'boolean');
+  const forbidden=(path,method,from,body)=>api(path,{method,headers:{origin:from,'content-type':'application/json'},body:JSON.stringify(body)});
+  for(const [from,confirm] of [['https://example.invalid',true],[origin,false]]){
+    assert.equal((await forbidden('tun-service','PUT',from,{install:true,confirm})).status,403);
+    assert.equal((await forbidden('privacy/restore','POST',from,{confirm})).status,403);
+  }
+  assert.equal(fs.existsSync(path.join(cwd,'data','privacy-preference.json')),false);
+  assert.equal(info.dns,'223.5.5.5');assert.equal(info.dnsOptions.length,8);
+  const setDns=(dns,from=origin)=>api('privacy/dns',{method:'PUT',headers:{origin:from,'content-type':'application/json'},body:JSON.stringify({dns})});
+  assert.equal((await setDns('1.1.1.1','https://example.invalid')).status,403);
+  assert.equal((await setDns('127.0.0.1')).status,400);
+  assert.equal((await setDns('8.8.8.8')).status,204);
+  const stale=await api('privacy',{method:'PUT',headers:{origin,'content-type':'application/json'},body:JSON.stringify({confirm:true,enable:true,node:'Verified',dns:info.dns})});
+  assert.equal(stale.status,400);assert.match(await stale.text(),/DNS/);
+  assert.equal((await setDns(info.dns)).status,204);
+  assert.deepEqual(info.nodes,[{name:'Verified',type:'trojan'},{name:'Domain',type:'vless',reality:true}]);assert.equal(info.excluded,4);
+  for(const marker of [domain.server,domain.uuid,domain['reality-opts']['public-key']])assert(!JSON.stringify(info).includes(marker));
   assert.deepEqual(info.httpPorts,[80,8000,8080,8888]);assert.equal(info.resolvers,2);assert.equal(info.unverified,1);
   assert(!JSON.stringify(info).includes('fixture-pass'));assert(!JSON.stringify(info).includes('192.0.2.21'));
   for(const [from,confirm,code] of [['https://example.invalid',true,403],[origin,false,403],[origin,true,400]]){
@@ -65,17 +86,25 @@ async function coldProfile(dir,cwd,controller){
   const page=await browser.newPage({viewport:{width:980,height:640}}),errors=[],writes=[];
   page.setDefaultTimeout(12000);page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/api/updates/check',r=>r.fulfill({json:{available:false}}));
-  let active=false,healthy=true,admin=true,nodes=info.nodes;
+  let active=false,healthy=true,admin=true,nodes=info.nodes,service=false,saved=false,disconnected=false;
+  const serviceWrites=[];
+  await page.route('**/api/tun-service',async r=>{
+    if(r.request().method()==='PUT'){
+      const b=r.request().postDataJSON();assert.equal(b.confirm,true);service=b.install;serviceWrites.push(service);return r.fulfill({status:204});
+    }
+    return r.fulfill({json:{installed:service,running:service,admin:false}});
+  });
   await page.route('**/api/privacy',async r=>{
    if(r.request().method()==='PUT'){
     writes.push(r.request().postDataJSON());await sleep(350);active=writes.at(-1).enable;
     return r.fulfill({status:204});
    }
-   return r.fulfill({json:active?{active:true,ready:healthy,blocked:1,node:'Verified',ports:info.ports,httpPorts:info.httpPorts,blockHttp:writes.at(-1).blockHttp,dns:info.dns}:{...info,admin,nodes}});
+   info.dns=(await (await api('privacy')).json()).dns;
+   return r.fulfill({json:active?{active:true,saved:true,disconnected,ready:healthy,blocked:1,node:'Verified',ports:info.ports,httpPorts:info.httpPorts,blockHttp:writes.at(-1).blockHttp,dns:info.dns,dnsOptions:info.dnsOptions}:{...info,admin,nodes,service,saved,restoreError:saved?'节点配置已变化，请重新确认网络保护':null}});
   });
   await page.route('**/api/ui/runtime*',async r=>{
    const response=await r.fetch(),body=await response.json();
-   if(active){body.protected=true;body.healthy=healthy;body.core=healthy?'running':'error'}
+   if(active){body.protected=true;body.disconnected=disconnected;body.healthy=healthy;body.core=healthy?'running':'error'}
    return r.fulfill({response,json:body});
   });
   const idle=()=>page.waitForSelector('body:not(.pending,.switching)',{state:'attached'});
@@ -89,17 +118,88 @@ async function coldProfile(dir,cwd,controller){
    await page.evaluate(()=>document.querySelector('main').scrollTop=0);await sleep(350);
    await page.screenshot({path:path.join(process.env.MEOW_SECURITY_SHOTS,name+'.png')});
   };
-  await page.goto(origin);await idle();await go('settings');
+  const preview='proxy-chain/preview';
+  const compare=(from,hops)=>api(preview,{method:'POST',headers:{origin:from,'content-type':'application/json'},body:JSON.stringify({hops})});
+  assert.equal((await compare('https://example.invalid',['Verified','Domain'])).status,403);
+  assert.equal((await compare(origin,['Verified','Plain'])).status,400);
+  assert.equal((await compare(origin,['Verified','Verified'])).status,400);
+  await page.goto(origin);await idle();await go('chain');
+  await page.click('[data-action=hopAdd][data-value=Verified]');await page.click('[data-action=hopAdd][data-value=Domain]');
+  let comparisons=0;
+  await page.route('**/api/proxy-chain/preview',async r=>{
+   assert.deepEqual(r.request().postDataJSON(),{hops:['Verified','Domain']});
+   comparisons++;await sleep(100);await r.fulfill({json:comparisons===1?{single:45,chain:101}:{single:null,chain:null}});
+  });
+  await page.click('#previewPair');
+  await page.waitForFunction(()=>document.querySelector('#previewResult').textContent.includes('101 ms'));
+  assert.equal(comparisons,1);assert.match(await page.innerText('#previewResult'),/45 ms.*101 ms.*单跳/);
+  await page.click('#previewPair');
+  await page.waitForFunction(()=>document.querySelector('#previewResult').textContent.includes('测试失败'));
+  assert.doesNotMatch(await page.innerText('#previewResult'),/建议单跳/);
+  assert.equal((await (await api('proxy-chain')).json()).enabled,false);
+  await page.click('[data-action=hopUp][data-value="1"]');assert.doesNotMatch(await page.innerText('#previewResult'),/101 ms/);
+  await go('resetChain');assert.equal(await page.locator('#previewPair').count(),0);
+  console.log('PASS preview origin, encrypted pair, hop edits invalidate old timings, unchanged live chain');
+  await go('settings');
   assert.equal(await page.locator('#view [data-action=privacy]').count(),0);
+  assert.match(await page.innerText('#servicePanel'),/未安装/);
+  await go('serviceInstall');await go('cancel');assert.deepEqual(serviceWrites,[]);
+  await go('serviceInstall');await page.click('#confirm');await idle();
+  assert.match(await page.innerText('#servicePanel'),/正在运行/);
+  await go('serviceInstall');await page.click('#confirm');await idle();
+  await go('serviceRemove');await page.click('#confirm');await idle();
+  assert.deepEqual(serviceWrites,[true,true,false]);
+  console.log('PASS service install, repair, removal and cancellation UI without changing the system');
   await go('security');
   assert.equal(await page.innerText('#heading'),'安全');
+  assert.equal(await page.inputValue('#privacyDns'),'223.5.5.5');
+  await shot('dns-default');
+  assert.equal(await page.locator('#privacyDns optgroup').count(),2);
+  assert.equal(await page.locator('#privacyDns option').count(),8);
+  await page.selectOption('#privacyDns','1.12.12.12');await idle();
+  await go('refresh');assert.equal(await page.inputValue('#privacyDns'),'1.12.12.12');
+  let probes=0;
+  await page.route('**/api/privacy/dns/test',async r=>{
+   assert.deepEqual(r.request().postDataJSON(),{dns:'1.12.12.12'});
+   probes++;await sleep(180);
+   return probes===1?r.fulfill({json:{dns:'1.12.12.12',delay:46}}):r.fulfill({status:502,body:'加密 DNS 测试失败，请重试或选择其他服务器'});
+  });
+  await page.click('#dnsTest');await page.waitForSelector('#privacyDns:disabled');
+  assert(await toggle.isDisabled());await page.waitForFunction(()=>document.querySelector('#dnsResult').textContent.includes('46 ms'));
+  await page.click('#dnsTest');await page.waitForFunction(()=>document.querySelector('#dnsResult').textContent.includes('测试失败'));
+  assert(await page.isEnabled('#privacyDns'));assert.equal(probes,2);
+  await page.selectOption('#privacyDns','8.8.4.4');await idle();await go('refresh');
+  assert.equal(await page.inputValue('#privacyDns'),'8.8.4.4');
+  assert.equal((await (await api('privacy')).json()).dns,'8.8.4.4');
+  console.log('PASS grouped DoH choices, saved setting, origin checks, stale confirmation, probe success and failure');
   assert.equal(await toggle.getAttribute('aria-checked'),'false');
-  assert.equal(await page.locator('select[name=node] option').count(),2);
+  assert.equal(await page.locator('select[name=node] option').count(),3);
   await toggle.click();await idle();assert.equal(await page.locator('#modal[open]').count(),0);
   assert.equal(writes.length,0);
   assert.equal(await page.getAttribute('#blockHttp','aria-checked'),'false');
   await go('blockHttp');assert.equal(await page.getAttribute('#blockHttp','aria-checked'),'true');
   assert.equal(writes.length,0);
+  assert.match(await page.innerText('.securityPage'),/可选 2 个，已排除 4 个/);
+  let mode='normal',hits=new Map(),calls=0;
+  await page.route('**/api/core/proxies/*/delay?*',async r=>{
+   const u=new URL(r.request().url()),name=decodeURIComponent(u.pathname.split('/').at(-2));
+   assert(['Domain','Verified'].includes(name));assert.equal(u.searchParams.get('expected'),'204');
+   assert.equal(u.searchParams.get('url'),'https://cp.cloudflare.com/generate_204');
+   const count=(hits.get(name)||0)+1;hits.set(name,count);calls++;
+   const delay=mode==='fail'?0:name==='Verified'?(count===1?8:122):35;
+   await sleep(mode==='slow'?400:20);await r.fulfill({json:{delay}}).catch(()=>{});
+  });
+  await page.click('#securePick');await page.waitForFunction(()=>document.querySelector('#secureResult').textContent.includes('35 ms'));
+  assert.equal(await page.inputValue('#privacyNode'),'Domain');assert.equal(calls,4);assert.equal(writes.length,0);
+  mode='fail';await page.click('#securePick');await page.waitForFunction(()=>document.querySelector('#secureResult').textContent.includes('保留原选择'));
+  assert.equal(await page.inputValue('#privacyNode'),'Domain');
+  mode='slow';await page.click('#securePick');assert(await toggle.isDisabled());await page.click('#securePick');
+  assert(await toggle.isEnabled());await page.selectOption('#privacyNode','Verified');await sleep(510);
+  assert.equal(await page.inputValue('#privacyNode'),'Verified');assert.equal(writes.length,0);
+  console.log('PASS encrypted candidates only, repeat check, no automatic activation, cancel and failure preserve selection');
+  await page.selectOption('#privacyNode','Domain');
+  assert.match(await page.locator('#privacyNode option:checked').innerText(),/REALITY/);
+  await toggle.click();await page.waitForSelector('#modal[open]');await go('cancel');assert.equal(writes.length,0);
   await page.selectOption('select[name=node]','Verified');
   await page.fill('textarea[name=deny]','example.org');
   await page.setViewportSize({width:1160,height:800});await verifyLayout();await shot('security');
@@ -114,17 +214,26 @@ async function coldProfile(dir,cwd,controller){
   }
   await page.setViewportSize({width:980,height:640});
   admin=false;await go('refresh');assert(await toggle.isDisabled());
-  admin=true;nodes=[];await go('refresh');assert(await toggle.isDisabled());
+  service=true;await go('refresh');assert(await toggle.isEnabled());
+  saved=true;await go('refresh');
+  assert.equal(await page.locator('[data-action=retryPrivacy]').count(),1);
+  assert.equal(await page.locator('[data-action=forgetPrivacy]').count(),1);
+  saved=false;
+  nodes=[];await go('refresh');assert(await toggle.isDisabled());
   nodes=info.nodes;await go('refresh');assert(await toggle.isEnabled());
-  await toggle.click();await page.click('#confirm');assert.equal(writes.length,0);
+  await toggle.click();assert.match(await page.innerText('#modal'),/Google · 8\.8\.4\.4/);await page.click('#confirm');assert.equal(writes.length,0);
   await go('cancel');assert.equal(await toggle.getAttribute('aria-checked'),'false');
   await toggle.click();await page.check('input[name=ack]');await page.click('#confirm');
   await page.waitForSelector('#privacySwitch[aria-busy=true]:disabled');await idle();
-  assert.deepEqual(writes,[{enable:true,node:'Verified',deny:'example.org',blockHttp:true,confirm:true}]);
+  assert.deepEqual(writes,[{enable:true,node:'Verified',deny:'example.org',blockHttp:true,dns:'8.8.4.4',confirm:true}]);
+  assert.equal(await page.locator('#privacyDns').count(),0);assert.equal(await page.innerText('#activeDns'),'Google · 8.8.4.4');
   assert.equal(await toggle.getAttribute('aria-checked'),'true');
   assert(await page.isDisabled('#blockHttp'));assert.equal(await page.getAttribute('#blockHttp','aria-checked'),'true');
   assert.match(await page.innerText('.securityHero'),/双栈 TUN 已就绪/);await shot('security-on');
-  healthy=false;await go('refresh');
+  assert.match(await page.innerText('.securityPage'),/下次启动自动恢复/);
+  healthy=false;disconnected=true;await go('refresh');
+  assert.match(await page.innerText('.securityHero'),/系统阻断已解除/);
+  disconnected=false;await go('refresh');
   assert.match(await page.innerText('.securityHero'),/系统阻断仍开启/);
   assert(await toggle.isEnabled());
   await go('home');assert.match(await page.innerText('.privacy'),/系统阻断仍开启/);

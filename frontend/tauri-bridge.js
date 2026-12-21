@@ -9,9 +9,9 @@
     }
     return response.json();
   };
-  const send = async (path, method = 'POST', body) => {
+  const send = async (path, method = 'POST', body, signal) => {
     const response = await fetch(`${API}${path}`, {
-      method,
+      method, signal,
       headers: body === undefined ? undefined : { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -127,7 +127,7 @@
       }
       const s = await coreGet('/api/ui/runtime' + (query.toString() ? '?' + query : ''));
       return {
-        protected:!!s.protected, proxy:s.proxy, accelerator:s.accelerator??{mode:'off',active:false,error:null}, traffic:s.traffic, logs:s.logs, revision:s.revision, append:s.append, retained:s.retained,
+        protected:!!s.protected, disconnected:!!s.disconnected, restoreError:s.restoreError, proxy:s.proxy, accelerator:s.accelerator??{mode:'off',active:false,error:null}, traffic:s.traffic, logs:s.logs, revision:s.revision, append:s.append, retained:s.retained,
         core: s.core, coreHealthy: s.healthy, mode: s.healthy ? 'Sidecar' : 'NotRunning',
         coreFailure: s.error ? { kind: 'startFailed', detail: s.error } : null,
         service: 'unavailable', serviceUnavailableReason: null, pendingAction: null,
@@ -149,9 +149,10 @@
       return { version: `Meow ${version}`, meta: false };
     },
     'plugin:mihomo|get_rules': () => coreGet('/api/core/rules'),
-    'plugin:mihomo|delay_proxy_by_name': async ({proxyName, testUrl, timeout, signal}) => {
+    'plugin:mihomo|delay_proxy_by_name': async ({proxyName, testUrl, timeout, signal, expected}) => {
       const query = new URLSearchParams();
       if (testUrl) query.set('url', testUrl);
+      if (expected) query.set('expected', expected);
       if (timeout) query.set('timeout', timeout);
       try {
         return await coreGet(`/api/core/proxies/${encodeURIComponent(proxyName)}/delay?${query}`,signal);
