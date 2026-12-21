@@ -137,7 +137,12 @@ impl MeowCore {
         core
     }
 
-    pub async fn start(&mut self, config: &Config, config_path: &Path) -> Result<(), Error> {
+    pub async fn start(
+        &mut self,
+        config: &Config,
+        config_path: &Path,
+        private_yaml: Option<&str>,
+    ) -> Result<(), Error> {
         if let Some(child) = self.child.as_mut() {
             if child.try_wait()?.is_none() {
                 self.state = Status::Running;
@@ -183,7 +188,10 @@ impl MeowCore {
         }
         let workdir = config_path.parent().unwrap_or_else(|| Path::new("."));
         self.runtime_file = None;
-        let runtime_file = crate::app_routing::RuntimeFile::prepare(config, config_path)?;
+        let runtime_file = match private_yaml {
+            Some(yaml) => Some(crate::app_routing::RuntimeFile::create(config_path, yaml)?),
+            None => crate::app_routing::RuntimeFile::prepare(config, config_path)?,
+        };
         let launch_path = runtime_file
             .as_ref()
             .map_or(config_path, |f| f.path.as_path());

@@ -492,6 +492,8 @@ useless_format = "deny"
 vec_init_then_push = "deny"
 
 [patch.crates-io]
+meow-common = { path = "../meow-common-0.32.0" }
+meow-listener = { path = "../meow-listener-0.32.0" }
 meow-proxy = { path = "../meow-proxy-0.32.0" }
 
 [profile.release]

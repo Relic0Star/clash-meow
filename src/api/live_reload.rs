@@ -42,21 +42,16 @@ fn runtime_yaml(
     mut config: Config,
     chain: &Chain,
     routing: &Routing,
-    live: &serde_json::Value,
+    live: LiveTun,
 ) -> anyhow::Result<String> {
     let tun = config.tun.get_or_insert_with(Default::default);
-    tun.enable = live["enable"]
-        .as_bool()
-        .ok_or_else(|| anyhow::anyhow!("无法读取 TUN 状态"))?;
+    tun.enable = live.enable;
     // A fallback address chosen at enable time belongs to our own adapter.
     // Re-probing the Windows address table would treat it as a conflict.
-    if tun.enable && tun.inet4_address.is_none() && live["inet4-address"].is_string() {
-        tun.inet4_address = Some(live["inet4-address"].clone());
+    if tun.enable && tun.inet4_address.is_none() {
+        tun.inet4_address = live.address.filter(|v| v.is_string() || v.is_array());
     }
-    match crate::app_routing::overlay_yaml(&config, chain, routing)? {
-        Some(yaml) => Ok(yaml),
-        None => Ok(serde_yaml::to_string(&config)?),
-    }
+    crate::app_routing::runtime_yaml(config, chain, routing)
 }
 
 // PATCH changes only the mode on Meow's live tunnel. Existing connections,
@@ -104,7 +99,7 @@ pub(super) struct Prepared {
 impl Prepared {
     pub(super) async fn new(
         state: &AppState,
-        config: &Config,
+        config: Config,
         chain: &Chain,
     ) -> Result<Option<Self>, ApiError> {
         let routing = Routing::load(&state.config_path).map_err(internal_error)?;
@@ -113,21 +108,18 @@ impl Prepared {
 
     pub(super) async fn with_routing(
         state: &AppState,
-        config: &Config,
+        config: Config,
         chain: &Chain,
         routing: Routing,
     ) -> Result<Option<Self>, ApiError> {
-        if !local_controller(config) {
+        if !local_controller(&config) {
             return Ok(None);
         }
-        let live = core_json(State(state.clone()), "/configs").await?;
-        let tun = live["tun"]["enable"]
-            .as_bool()
-            .ok_or_else(|| internal_error("无法读取 TUN 状态"))?;
-        let base = config.clone();
+        let live = live_tun(state).await?;
+        let tun = live.enable;
         let selection = chain.clone();
         let payload = tokio::task::spawn_blocking(move || {
-            runtime_yaml(base, &selection, &routing, &live["tun"]).map(|yaml| STANDARD.encode(yaml))
+            runtime_yaml(config, &selection, &routing, live).map(|yaml| STANDARD.encode(yaml))
         })
         .await
         .map_err(internal_error)?
@@ -278,6 +270,13 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), yaml);
         }
         assert_eq!(calls.load(SeqCst), 6);
+        // An empty blacklist must still use PATCH with this PATCH-only controller.
+        Routing {
+            mode: crate::app_routing::Mode::Blacklist,
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
         assert!(!apply_config(&state, config, ConfigSource::Mode)
             .await
             .unwrap());
@@ -398,7 +397,13 @@ mod tests {
             hops: vec!["B".into(), "A".into()],
         };
         let tun = serde_json::json!({"enable":true, "inet4-address":"198.18.0.5/30"});
-        let yaml = runtime_yaml(config.clone(), &chain, &Routing::default(), &tun).unwrap();
+        let yaml = runtime_yaml(
+            config.clone(),
+            &chain,
+            &Routing::default(),
+            serde_json::from_value(tun).unwrap(),
+        )
+        .unwrap();
         let raw: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(raw["tun"]["enable"], true);
         assert_eq!(raw["tun"]["inet4-address"], "198.18.0.5/30");

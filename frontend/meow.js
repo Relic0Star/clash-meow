@@ -4,9 +4,10 @@ const {tr,languages,known}=window.MeowLanguages;
 const {invoke,get,send}=window.__MEOW__, $=id=>document.getElementById(id);
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const clean=v=>String(v??'').replace(/https?:\/\/\S+/gi,tr('[链接已隐藏]')).replace(/(token|password|secret)\s*[:=]\s*\S+/gi,'$1=***');
-const pageTitles=()=>({home:tr('概览'),nodes:tr('代理节点'),chain:tr('链式代理'),profiles:tr('订阅'),apps:tr('应用分流'),connections:tr('连接'),rules:tr('规则'),logs:tr('日志'),settings:tr('设置')});
+const pageTitles=()=>({home:tr('概览'),nodes:tr('代理节点'),chain:tr('链式代理'),profiles:tr('订阅'),apps:tr('应用分流'),security:tr('安全'),connections:tr('连接'),rules:tr('规则'),logs:tr('日志'),settings:tr('设置')});
 let names=pageTitles();
 const paths={
+ security:'M12 2 3.5 5.5v6c0 5 4 8.5 8.5 10.5 4.5-2 8.5-5.5 8.5-10.5v-6L12 2ZM9 11h6v5H9zM10 11V9a2 2 0 0 1 4 0v2',
  game:'M7 6h10c2 0 3 2 3.5 4l1.3 7c.4 2.4-2 3.4-3.5 1.8L15 15H9l-3.3 3.8C4.2 20.4 1.8 19.4 2.2 17l1.3-7C4 8 5 6 7 6ZM6 10.5h4M8 8.5v4m7-1h.1m2-2h.1',
  external:'M14 4h6v6M20 4 10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5',
  globe:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2c-5 5-5 15 0 20 5-5 5-15 0-20Z',
@@ -45,6 +46,7 @@ function translateShell(){
  names=pageTitles();
  $('nav').innerHTML=Object.keys(names).slice(0,-1).map(k=>btn(k,icon(k)+names[k])).join('');
  $('settings').innerHTML=icon('settings')+names.settings;
+ for(const b of document.querySelectorAll('aside button[data-action]'))if(names[b.dataset.action])b.title=names[b.dataset.action];
  $('languageShortcut').innerHTML=icon('globe');
  $('languageShortcut').title=tr('界面语言')+' · Language';
  $('languageShortcut').setAttribute('aria-label',$('languageShortcut').title);
@@ -201,11 +203,12 @@ function status(){
  $('core').textContent=runtime.coreHealthy?tr('Meow 内核运行中'):tr('内核未就绪');
  $('dot').className=runtime.coreHealthy?'online':'';
  $('warning').hidden=runtime.coreHealthy;
- $('warning').textContent=clean(tr(runtime.coreFailure?.detail)||tr('内核未启动，请检查端口或在设置中重新启动。'));
+ $('warning').textContent=runtime.protected?tr('内核未就绪 · 系统阻断仍开启'):clean(tr(runtime.coreFailure?.detail)||tr('内核未启动，请检查端口或在设置中重新启动。'));
 }
 async function readNodes(){
  model=await invoke('get_proxy_view');
  groups=model.groups.filter(g=>!g.hidden);
+ if(savedApps.mode==='games'&&savedApps.exit!=='driver')for(const g of [...groups,model.global])if(g)g.members=g.members.filter(m=>m.name!=='MEOW-GAME');
  if(model.global) info.mode==='global'?groups.unshift(model.global):groups.push(model.global);
  groupName=group()?.name||'';
  model.hasNodes=groups.some(item=>item.members.some(m=>m.kind==='node'&&canLocate(m.name)));
@@ -219,7 +222,7 @@ function control(){
 }
 let last,history=[],connectionCount=0,logRevision,connectionRevision;
 let viewRevision=0;
-let statsMarkup='',listMarkup='';
+let listMarkup='';
 const delayButtons=new Map();
 function indexDelayButtons(){
  delayButtons.clear();
@@ -233,8 +236,14 @@ function indexDelayButtons(){
 }
 function traffic(data){
  const now=performance.now(),d=data.downloadTotal||0,u=data.uploadTotal||0;
- const rate=(x,y)=>last?Math.max(0,(x-y)*1000/(now-last.time)):0;
- history.push([rate(d,last?.d),rate(u,last?.u)]);history=history.slice(-45);last={time:now,d,u};
+ const elapsed=last?now-last.time:0;
+ // Preserve the previous counters if two refreshes share a clock tick.
+ if(!last||elapsed>0){
+  const rate=(x,y)=>elapsed?Math.max(0,(x-y)*1000/elapsed):0;
+  history.push([rate(d,last?.d),rate(u,last?.u)]);
+  if(history.length>45)history.shift();
+  last={time:now,d,u};
+ }
  connectionCount=data.connectionCount??data.connections?.length??0;
  if(page==='connections'){
   if(data.connections)connections=data.connections;
@@ -242,17 +251,28 @@ function traffic(data){
  }
 }
 function stats(){
- const peak=Math.max(1024,...history.flat()),values=history.at(-1)||[0,0];
- const metrics=[tr('下载'),tr('上传')].map((t,i)=>{
-  const v=values[i]/1024;
-  return `<div class="metric"><small><b class="${i?'up':'down'}">${i?'↑':'↓'}</b>${t}</small>${(v>=1024?v/1024:v).toFixed(1)} <span>${v>=1024?'MB':'KB'}/s</span></div>`;
- }).join('');
- const lines=['#129b86','#e9a056'].map((color,i)=>{
-  const pts=history.map((v,j)=>`${(45-history.length+j)*10},${61-v[i]/peak*55}`).join(' ');
-  return `<polyline points="0,61 ${pts}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
- }).join('');
- const markup=`<div class="row"><h3>${tr('实时流量')}</h3>${btn('connections',connectionCount+tr(' 个连接'),'','num')}</div><div class="split">${metrics}</div><svg class="chart" viewBox="0 0 440 67" preserveAspectRatio="none"><path d="M0 10H440M0 36H440M0 61H440" stroke="#e2ecea" stroke-dasharray="4 4"/>${lines}</svg>`;
- if(statsMarkup!==markup){$('stats').innerHTML=markup;statsMarkup=markup}
+ const root=$('stats');
+ if(!root.firstChild){
+  const metrics=[tr('下载'),tr('上传')].map((t,i)=>
+   '<div class="metric"><small><b class="'+(i?'up':'down')+'">'+(i?'↑':'↓')+'</b>'+t+'</small>0.0 <span>KB/s</span></div>').join('');
+  const lines=['#129b86','#e9a056'].map(color=>'<polyline fill="none" stroke="'+color+'" stroke-width="2" vector-effect="non-scaling-stroke"/>').join('');
+  root.innerHTML='<div class="row"><h3>'+tr('实时流量')+'</h3>'+btn('connections','','','num')+'</div><div class="split">'+metrics+'</div><svg class="chart" viewBox="0 0 440 67" preserveAspectRatio="none"><path d="M0 10H440M0 36H440M0 61H440" stroke="#e2ecea" stroke-dasharray="4 4"/>'+lines+'</svg>';
+ }
+ const num=root.querySelector('.num'),caption=connectionCount+tr(' 个连接');
+ if(num.textContent!==caption)num.textContent=caption;
+ const values=history.at(-1)||[0,0];
+ let peak=1024;
+ for(const [down,up] of history)peak=Math.max(peak,down,up);
+ const lines=root.querySelectorAll('polyline');
+ root.querySelectorAll('.metric').forEach((metric,i)=>{
+  const v=values[i]/1024,number=(v>=1024?v/1024:v).toFixed(1)+' ',unit=v>=1024?'MB/s':'KB/s';
+  const text=metric.firstElementChild.nextSibling;
+  if(text.data!==number)text.data=number;
+  if(metric.lastElementChild.textContent!==unit)metric.lastElementChild.textContent=unit;
+  let points='0,61';
+  for(let j=0;j<history.length;j++)points+=' '+(45-history.length+j)*10+','+(61-history[j][i]/peak*55).toFixed(2);
+  if(lines[i].getAttribute('points')!==points)lines[i].setAttribute('points',points);
+ });
 }
 const infoNode=n=>/流量|到期|过期|重置|官网|剩余|有效期|套餐/.test(n);
 const builtin=new Set(['DIRECT','REJECT','REJECT-DROP','PASS','COMPATIBLE','GLOBAL','DNS','MATCH']);
@@ -355,10 +375,11 @@ function animateView(){
 }
 function acceleratorCard(){
  const {mode='off',active,error}=tun.accelerator||{};
+ if(savedApps.mode==='games')return `<div id="acceleratorCard" class="card row"><div class="tools"><span class="tile">${icon('game')}</span><div><h3>${tr('游戏分流')}</h3><small>${esc(savedApps.exit==='driver'?tr('无网卡兼容'):savedApps.exit.adapter||'127.0.0.1:'+savedApps.exit.socks)} · ${savedApps.games.length}${tr(' 个应用')}</small></div></div>${btn('apps',tr('应用分流'))}</div>`;
  const text=error?tr(error):active?tr('正在避让 · TUN 和本软件的系统代理已暂停，本地代理端口可用'):mode==='auto'?tr('监测中 · 检测到其他虚拟网卡接管公网路由后自动暂停代理'):tr('与游戏加速器同时使用时，可让 Clash 暂停接管网络');
  const options=[['off',tr('关闭')],['auto',tr('自动避让')],['always',tr('始终避让')]];
  return `<div id="acceleratorCard" class="card row ${active?'yielding':''}"><div class="tools"><span class="tile">${icon('game')}</span><div><h3><label for="acceleratorMode">${tr('加速器优先')}</label></h3><small id="acceleratorHint" role="status" class="${error?'danger':''}">${esc(text)}</small></div></div>
- <select id="acceleratorMode" aria-describedby="acceleratorHint" ${tunBusy()||changing?'disabled':''}>${options.map(([key,label])=>`<option value="${key}" ${mode===key?'selected':''}>${label}</option>`).join('')}</select></div>`;
+ <div class="tools">${mode==='off'?btn('gameSetup',tr('游戏分流')):''}<select id="acceleratorMode" aria-describedby="acceleratorHint" ${tunBusy()||changing?'disabled':''}>${options.map(([key,label])=>`<option value="${key}" ${mode===key?'selected':''}>${label}</option>`).join('')}</select></div></div>`;
 }
 function changeAccelerator(input){
  const mode=input.value,previous=tun.accelerator?.mode||'off';
@@ -370,6 +391,7 @@ function changeAccelerator(input){
  confirmAction(tr('加速器优先'),hint+' '+tr('避让会暂停所有应用的 TUN 和 Clash 系统代理，部分连接可能中断或改为直连。手动指定本地代理端口的应用仍可走 Clash。'),apply);
 }
 function tunLabel(){
+ if(runtime.protected)return tr('本次网络保护');
  if(tun.accelerator?.active&&!tun.enable)return tun.saved?tr('已暂停 · 避让结束后恢复'):tr('已暂停 · 加速器优先');
  if(tunBusy())return tun.pending?tr('正在启动虚拟网卡…'):tr('正在关闭虚拟网卡…');
  if(tun.enable)return tr('已启用 · 下次启动自动恢复');
@@ -383,7 +405,7 @@ function paintTun(){
  el.setAttribute('aria-busy',String(pending));
  el.setAttribute('aria-checked',String(!!tun.enable));
  el.dataset.target=String(pending?tun.pending:tun.enable);
- el.disabled=pending||!!tun.accelerator?.active;
+ el.disabled=pending||!!tun.accelerator?.active||runtime.protected;
  const pick=$('acceleratorMode');
  if(pick)pick.disabled=pending||!!changing;
  const proxy=$('proxy')?.querySelector('[data-action=proxy]');
@@ -449,7 +471,7 @@ function chainView(){
  return `<div class="chainIntro card"><div class="row"><div class="tools"><span class="tile">${icon('chain')}</span><div><h2>${tr('链式代理')}</h2><small>${tr('选择至少两个节点，按从本机到目标的顺序连接。')}</small></div></div><span class="pill ${!chain.enabled||!runtime.coreHealthy?'inactive':''}">${current}</span></div>
  <p>${tr('开启后，链路接管 Meow 的 TCP 流量，暂停原代理模式和订阅规则。应用分流仍优先，需代理的 UDP 会被拦截。')}</p>
  ${!sys.managed&&!tun.enable?`<small class="chainWarning">${tr('当前未开启系统代理或 TUN。只有手动接入 Meow 的流量会经过链路。')}</small>`:''}
- ${savedApps.mode!=='off'?`<small class="chainWarning">${tr('应用分流 · ')}${appModes[savedApps.mode][0]} · ${tr('设为直连的应用不会经过链路。')}</small>`:''}
+ ${savedApps.mode!=='off'?`<small class="chainWarning">${tr('应用分流 · ')}${appModes[savedApps.mode][0]} · ${savedApps.mode==='games'?(savedApps.exit==='driver'?tr('游戏和加速器进程不经过链路。'):tr('游戏走加速器，其他应用沿用 Clash 策略')):tr('设为直连的应用不会经过链路。')}</small>`:''}
  ${chain.enabled?`<div class="chainLive"><span class="ellipsis" title="${esc(chain.hops.join(' → '))}">${tr('已应用')} · ${routeCaption(chain.hops)}</span><button class="flat" data-action="probeChain" ${!runtime.coreHealthy||chainDelay===-1?'disabled':''}>${icon('speed')}${probe}</button></div>`:''}</div>
  <div class="chainLayout"><section class="card chainRoute"><div class="row"><h3>${tr('连接顺序')}</h3><span class="muted">${tr('{0} 跳',draftHops.length)}</span></div>
  <ol class="hopList"><li class="hopEnd"><span class="hopNum">${icon('home')}</span>${tr('本机')}</li>
@@ -555,13 +577,38 @@ const field=(key,name,value)=>`<label>${name}<input type="number" min="0" max="6
 const modeTitles=()=>({
  off:[tr('关闭'),tr('所有应用沿用当前代理模式')],
  whitelist:[tr('白名单'),tr('仅选中的应用使用 Clash，其他应用直连')],
- blacklist:[tr('黑名单'),tr('选中的应用直连，其他应用使用 Clash')]
+ blacklist:[tr('黑名单'),tr('选中的应用直连，其他应用使用 Clash')],
+ games:[tr('游戏分流'),tr('游戏走加速器，其他应用沿用 Clash 策略')]
 });
 let appModes=modeTitles();
 let savedApps={mode:'off',whitelist:[],blacklist:[]},draftApps=null,runningApps=[],appSearch='';
 const appDirty=()=>draftApps&&JSON.stringify(savedApps)!==JSON.stringify(draftApps);
-const activeNames=()=>draftApps[draftApps.mode]||[];
+let editHelpers=false;
+const listKey=()=>draftApps.mode==='games'&&editHelpers?'accelerators':draftApps.mode;
+const activeNames=()=>draftApps[listKey()]||[];
+let adapters=[],exitDrafts={};
+function selectGameExit(type){
+ const current=draftApps.exit;
+ if(current&&current!=='driver')Object.assign(exitDrafts,current);
+ draftApps.exit=type==='driver'?'driver':type==='socks'?{socks:exitDrafts.socks??0}:{adapter:exitDrafts.adapter??''};
+}
+async function loadAdapters(){
+ try{adapters=await get('/api/game-adapters')}catch{adapters=[];notice(tr('无法读取网卡'))}
+}
+function gamePanel(){
+ const exit=draftApps.exit||{},driver=exit==='driver',socks=Object.hasOwn(exit,'socks'),name=exit.adapter||'';
+ const missing=name&&!adapters.includes(name);
+ return `<div class="card gamePanel"><div class="tools"><strong>${tr('加速器出口')}</strong>
+ <select id="gameType" aria-label="${tr('加速器出口')}"><option value="driver" ${driver?'selected':''}>${tr('无网卡兼容')}</option><option value="adapter" ${!socks&&!driver?'selected':''}>${tr('虚拟网卡')}</option><option value="socks" ${socks?'selected':''}>SOCKS5</option></select>
+ ${driver?'':socks?`<label>127.0.0.1 <input id="gamePort" type="number" min="1" max="65535" placeholder="${tr('端口')}" value="${exit.socks||''}"></label>`:
+ `<select id="gameAdapter" aria-label="${tr('虚拟网卡')}"><option value="">${tr('选择加速器网卡')}</option>${[...adapters,...(missing?[name]:[])].map(n=>`<option value="${esc(n)}" ${n===name?'selected':''}>${esc(n)}</option>`).join('')}</select>${btn('refreshAdapters',icon('refresh')+tr('刷新'))}`}</div>
+ <small>${driver?tr('先在加速器中启动加速，再启动游戏。选中的游戏和加速器进程不走 Clash 节点，其他应用保持原策略。'):socks?tr('填写加速器提供的本机免认证端口。游戏使用 UDP 时需支持 UDP 转发。'):tr('先启动加速，再选择对应的虚拟网卡。仅支持驱动拦截的加速器无法指定出口。')}</small>
+ ${!driver&&!socks&&(missing||!adapters.length)?`<small class="danger">${tr('未找到可用的加速器网卡，请启动加速后刷新。')}</small>`:''}
+ <small>${driver?tr('驱动未接管的游戏连接会直连。请在加速器中确认流量。若仍冲突，可关闭 TUN 并开启系统代理，仅支持系统代理的应用会继续走 Clash。'):tr('只对识别到的游戏进程生效。出口不可用时游戏可能断网，其他应用不受影响。')}</small>
+ <div class="tools gameTabs">${btn('gameList',tr('游戏进程'),'games',editHelpers?'':'primary')}${btn('gameList',tr('加速器进程（可选）'),'accelerators',editHelpers?'primary':'')}</div></div>`;
+}
 function appHint(){
+ if(draftApps.mode==='games')return tun.accelerator?.mode&&tun.accelerator.mode!=='off'?tr('请先在概览关闭加速器优先'):draftApps.exit==='driver'?tr('保存后请重新连接游戏。只有能识别进程的新连接才会匹配名单。'):tr('请开启 TUN，保存后重新连接游戏，并在加速器中确认流量。');
  if(info.chain)return tr('使用 Clash 的应用将通过链式代理连接。');
  if(info.mode==='direct')return tr('当前为直连模式，所有应用均直连。请在概览切换到规则或全局模式。');
  if(!sys.managed&&!tun.enable)return tr('当前未开启系统代理或 TUN。名单仅作用于已接入 Meow 的连接。');
@@ -572,9 +619,10 @@ function appsView(){
  const cards=Object.entries(appModes).map(([key,[title,desc]])=>
   `<button data-action="appMode" data-value="${key}" class="appMode" aria-pressed="${key===mode}"><span class="row"><strong>${title}</strong><i></i></span><small>${desc}</small></button>`).join('');
  const help=`<div class="routeHint">${appHint()}<small>${tr('按实际联网的 .exe 文件名匹配，同名进程共用一条规则。没有使用系统代理的应用可通过 TUN 接入。')}</small></div>`;
- if(mode==='off')return `<div class="appModes">${cards}</div><div class="card appIntro"><div class="tile">${icon('apps')}</div><h2>${tr('选择一种分流模式')}</h2><p>${tr('白名单和黑名单各自保存。关闭应用分流会保留两份名单。')}</p></div>${help}`;
+ if(mode==='off')return `<div class="appModes">${cards}</div><div class="card appIntro"><div class="tile">${icon('apps')}</div><h2>${tr('选择一种分流模式')}</h2><p>${tr('关闭应用分流会保留各模式的名单。')}</p></div>${help}`;
  return `<div class="appModes">${cards}</div>
- <div class="card appSelected"><div class="row"><div class="tools"><h3>${appModes[mode][0]}</h3><span class="pill" id="appCount"></span></div>
+ ${mode==='games'?gamePanel():''}
+ <div class="card appSelected"><div class="row"><div class="tools"><h3>${mode==='games'?(editHelpers?tr('加速器进程（可选）'):tr('游戏进程')):appModes[mode][0]}</h3><span class="pill" id="appCount"></span></div>
  <div class="tools">${btn('clearApps',tr('清空'),'','flat')}${btn('manualApp',tr('手动输入'))}${btn('chooseApps',icon('add')+tr('选择程序'))}</div></div>
  <input id="appFiles" type="file" multiple accept=".exe" hidden><div id="pickedApps"></div></div>
  <div class="row section"><h2>${tr('正在运行的应用')}</h2><div class="tools"><input id="appSearch" type="search" placeholder="${tr('搜索进程名')}" value="${esc(appSearch)}">${btn('reloadApps',icon('refresh')+tr('刷新'))}</div></div>
@@ -589,7 +637,7 @@ function updateAppList(){
  const names=activeNames(),chosen=new Set(names);
  $('appCount').textContent=names.length+tr(' 个应用');
  $('pickedApps').innerHTML=names.length?names.map(n=>btn('toggleApp',`<span class="ellipsis">${esc(n)}</span><b>×</b>`,n,'appChip')).join(''):
-  `<small>${draftApps.mode==='whitelist'?tr('白名单为空，应用后所有应用都将直连。'):tr('黑名单为空，所有应用沿用当前代理模式。')}</small>`;
+  `<small>${draftApps.mode==='games'?(editHelpers?tr('仅添加加速器的联网进程，让它直连，避免二次代理。'):tr('请选择实际联网的游戏进程')):draftApps.mode==='whitelist'?tr('白名单为空，应用后所有应用都将直连。'):tr('黑名单为空，所有应用沿用当前代理模式。')}</small>`;
  const visible=runningApps.filter(n=>n.includes(appSearch.trim().toLowerCase()));
  $('runningApps').innerHTML=visible.length?'<div class="appGrid">'+visible.map(n=>
   `<button title="${esc(n)}" data-action="toggleApp" data-value="${esc(n)}" aria-pressed="${chosen.has(n)}"><i>${chosen.has(n)?'✓':''}</i><span class="ellipsis">${esc(n)}</span></button>`).join('')+'</div>':empty(tr('未找到应用，可以手动输入进程名或选择程序文件。'));
@@ -604,15 +652,28 @@ function addApps(values){
   next.add(name);
  }
  if(next.size>512)return notice(tr('每份名单最多选择 512 个应用'));
- draftApps[draftApps.mode]=[...next].sort();updateAppList();
+ draftApps[listKey()]=[...next].sort();updateAppList();
 }
 async function loadRunningApps(){
  try{runningApps=await get('/api/running-apps')}
  catch{runningApps=[];notice(tr('无法获取进程列表，仍可手动添加应用'))}
 }
 async function saveApps(){
+ if(draftApps.mode==='games'){
+  const exit=draftApps.exit||{};
+  if(!draftApps.games?.length||(exit!=='driver'&&!exit.adapter&&!exit.socks))return notice(tr('请选择游戏进程和加速器出口'));
+  if(exit.socks&&(!Number.isInteger(exit.socks)||exit.socks<1||exit.socks>65535))return notice(tr('请输入有效的加速器端口'));
+ }
+ const payload=structuredClone(draftApps);
+ if(payload.mode!=='games'&&payload.exit&&payload.exit!=='driver'){
+  const port=payload.exit.socks;
+  if(!payload.exit.adapter&&!(Number.isInteger(port)&&port>0&&port<=65535)){
+   if(savedApps.exit)payload.exit=savedApps.exit;else delete payload.exit;
+  }
+ }
  const save=()=>startChange('apps',async()=>{
-  savedApps=await send('/api/app-routing','PUT',draftApps);
+  savedApps=await send('/api/app-routing','PUT',payload);
+  exitDrafts={};
   draftApps=page==='apps'?structuredClone(savedApps):null;
   notice(tr('已应用 · ')+appModes[savedApps.mode][0]);
  });
@@ -622,29 +683,100 @@ async function saveApps(){
 }
 function routingAction(a,v){
  switch(a){
-  case 'appMode': draftApps.mode=v;appSearch='';return render();
+  case 'gameList': editHelpers=v==='accelerators';appSearch='';return render();
+  case 'refreshAdapters': return loadAdapters().then(render);
+  case 'appMode': editHelpers=false;draftApps.mode=v;appSearch='';if(v==='games'){draftApps.exit??='driver';if(draftApps.exit.adapter)return loadAdapters().then(render)}return render();
   case 'reloadApps': return loadRunningApps().then(updateAppList);
   case 'toggleApp': {
    const names=activeNames(),idx=names.indexOf(v);
    if(idx===-1)return addApps([v]);
    names.splice(idx,1);return updateAppList();
   }
-  case 'clearApps': draftApps[draftApps.mode]=[];return updateAppList();
+  case 'clearApps': draftApps[listKey()]=[];return updateAppList();
   case 'chooseApps': return $('appFiles').click();
   case 'manualApp': return dialog(tr('手动添加应用'),`<label>${tr('进程文件名')}<input name="exe" placeholder="${tr('例如 chrome.exe')}" required maxlength="255" autocomplete="off"></label><small>${tr('应用未启动时也可以添加，按文件名匹配。')}</small>`,tr('添加'),data=>addApps([data.get('exe')]));
-  case 'resetApps': draftApps=structuredClone(savedApps);appSearch='';return render();
+  case 'resetApps': exitDrafts={};draftApps=structuredClone(savedApps);appSearch='';return render();
   case 'saveApps': return saveApps();
  }
 }
 document.addEventListener('input',e=>{
+ if(e.target.id==='gamePort'&&!changing){draftApps.exit={socks:Number(e.target.value)};return updateAppList()}
  if(e.target.id==='appSearch'){appSearch=e.target.value;updateAppList()}
 });
 document.addEventListener('change',e=>{
+ if(e.target.id==='gameType'&&!changing){selectGameExit(e.target.value);if(e.target.value==='adapter')return run(()=>loadAdapters().then(render));return render()}
+ if(e.target.id==='gameAdapter'&&!changing){draftApps.exit={adapter:e.target.value};return updateAppList()}
  if(e.target.id==='appFiles'&&!busy&&changing!=='apps'&&draftApps&&draftApps.mode!=='off'){
   addApps([...e.target.files].map(file=>file.name));e.target.value='';
  }
 });
 
+let privacy=null;
+const privacyDraft={node:'',deny:'',blockHttp:false};
+function privacyRow(){
+ return '<div class="table privacy"><div class="line"><div class="tools"><span class="tile">'+icon('security')+'</span><div><strong>'+tr('本次网络保护')+'</strong><small>'+
+  tr(runtime.coreHealthy?'系统阻断已启用 · 查看保护详情':'内核未就绪 · 系统阻断仍开启')+
+  '</small></div></div>'+btn('security',tr('查看与解除')+icon('more'),'','flat')+'</div></div>';
+}
+function securityView(){
+ const s=privacy;
+ if(!s)return empty(tr('正在连接'));
+ const on=s.active,unavailable=on&&(!s.ready||!runtime.coreHealthy);
+ const state=on?tr(unavailable?'内核未就绪 · 系统阻断仍开启':'双栈 TUN 已就绪'):tr(!s.admin?'开启需管理员权限':!s.nodes.length?'没有可用的加密节点':'未开启');
+ const blockHttp=on?!!s.blockHttp:privacyDraft.blockHttp;
+ const httpPorts=s.httpPorts||[];
+ const ports=esc(s.ports.join(', '));
+ const intro='<section class="card securityHero '+(on?unavailable?'blocked':'enabled':'')+'"><div class="row"><div class="tools"><span class="tile">'+icon('security')+'</span><div><h2 id="privacyTitle">'+tr('本次网络保护')+'</h2><small role="status">'+state+'</small></div></div>'+
+  '<button id="privacySwitch" class="switch" role="switch" aria-checked="'+on+'" aria-labelledby="privacyTitle" aria-describedby="privacyHelp" data-action="privacy"></button></div>'+
+  '<p id="privacyHelp">'+tr('加密节点 · 加密 DNS · 双栈故障阻断')+'</p></section>';
+ const dnsCheck=on?'':s.resolvers?tr('原配置的 {0} 项 DNS 上游中，{1} 项未确认加密',s.resolvers,s.unverified):tr('原配置未指定可核验的 DNS 上游');
+ let node,deny,help='<p class="securityHint">'+tr('保护仅在本次运行期间生效，退出客户端后解除。')+'</p>';
+ if(on){
+  node='<strong class="secureValue">'+esc(s.node)+'</strong>';
+  deny='<strong>'+tr('已应用 {0} 条',s.blocked)+'</strong>';
+ }else{
+  const choices=s.nodes.map(n=>'<option value="'+esc(n.name)+'"'+(n.name===privacyDraft.node?' selected':'')+'>'+esc(n.name)+' · '+esc(n.type.toUpperCase())+'</option>').join('');
+  node='<select id="privacyNode" name="node" aria-labelledby="nodeLabel" required><option value="">'+tr(s.nodes.length?'选择节点':'没有可用的加密节点')+'</option>'+choices+'</select>';
+  deny='<textarea name="deny" id="privacyDeny" aria-labelledby="denyLabel" rows="3" maxlength="65536" spellcheck="false" placeholder="example.org&#10;192.0.2.0/24&#10;2001:db8::/32">'+esc(privacyDraft.deny)+'</textarea>';
+  help='<p class="securityHint">'+tr('请以管理员身份开启本机 TUN，关闭应用分流、链式代理和加速器优先')+'</p>';
+ }
+ return '<div class="stack securityPage">'+intro+help+
+  '<section class="table"><div class="line"><div><strong id="nodeLabel">'+tr('加密节点')+'</strong>'+(on?'':'<small>'+tr('仅支持 IP 地址节点，已排除 {0} 个不兼容节点',s.excluded)+'</small>')+'</div>'+node+'</div>'+
+  '<div class="line"><div><strong>'+tr('加密 DNS')+'</strong>'+(dnsCheck?'<small>'+dnsCheck+'</small>':'')+'</div><span class="secureValue">Cloudflare DoH · '+esc(s.dns)+'</span></div>'+
+  '<div class="line"><div><strong>'+tr('故障阻断')+'</strong><small>'+tr('内核异常退出时阻止直连，直到关闭保护或退出客户端。')+'</small></div><span class="secureValue">IPv4 / IPv6</span></div></section>'+
+  '<section class="table"><div class="line"><div><strong id="blockHttpLabel">'+tr('阻断常见 HTTP 端口')+'</strong><small id="blockHttpHelp">'+tr('随本次保护生效。按端口阻断，可能影响其他服务。')+' '+esc(httpPorts.join(', '))+'</small></div>'+
+  '<button id="blockHttp" class="switch" role="switch" aria-labelledby="blockHttpLabel" aria-describedby="blockHttpHelp" aria-checked="'+blockHttp+'" data-action="blockHttp"></button></div>'+
+  '<div class="line"><strong>'+tr('阻断端口')+'</strong><span class="secureValue">'+ports+'</span></div>'+
+  '<div class="line'+(on?'':' denyEditor')+'"><div><strong id="denyLabel">'+tr('自定义阻断规则')+'</strong>'+(on?'':'<small>'+tr('阻断名单最多 256 条，每行填写一个 IP、CIDR 或域名')+'</small>')+'</div>'+deny+'</div></section></div>';
+}
+function paintPrivacy(){
+ const el=$('privacySwitch');
+ if(!el||!privacy)return;
+ const pending=changing==='privacy';
+ el.setAttribute('aria-busy',String(pending));
+ el.disabled=!!changing||(!privacy.active&&(!privacy.admin||!privacy.nodes.length));
+ $('blockHttp').disabled=pending||privacy.active||!privacy.httpPorts?.length;
+ if($('privacyNode'))$('privacyNode').disabled=pending||!privacy.nodes.length;
+ if($('privacyDeny'))$('privacyDeny').disabled=pending;
+}
+function privacyDialog(){
+ if(page!=='security'||!privacy)return;
+ const change=body=>startChange('privacy',async()=>{
+  await send('/api/privacy','PUT',{...body,confirm:true});
+  resetTests();last=null;history=[];groupName='';connections=[];connectionRevision=undefined;
+  notice(tr(body.enable?'已启用本次网络保护':'已解除本次网络保护'));
+ });
+ if(privacy.active){
+  return dialog(tr('解除保护'),'<p>'+tr('解除后会重启内核，恢复原订阅和网络策略。')+'</p>',tr('解除保护'),()=>change({enable:false}));
+ }
+ if(!$('privacyNode').reportValidity())return;
+ const node=$('privacyNode').value,deny=$('privacyDeny').value,blockHttp=privacyDraft.blockHttp;
+ const form='<div class="privacyForm"><strong>'+esc(node)+'</strong>'+(blockHttp?'<small>'+tr('阻断常见 HTTP 端口')+' · '+esc(privacy.httpPorts.join(', '))+'</small>':'')+'<p>'+tr('将重启内核，使用 Cloudflare 加密 DNS，并临时接管系统 DNS。其他应用只能通过此节点外连，局域网和现有连接可能中断。')+'</p>'+
+  '<label class="ack"><input required type="checkbox" name="ack">'+tr('我了解内核故障时将阻断外连，退出客户端后保护结束。')+'</label></div>';
+ dialog(tr('本次网络保护'),form,tr('确认启用'),data=>{
+  if(data.get('ack')&&node)change({enable:true,node,deny,blockHttp});
+ });
+}
 function settings(){
  return '<div class="stack">'+updatePanel()+'<div class="table">'+[['port',tr('HTTP 端口')],['socks-port',tr('SOCKS 端口')],['mixed-port',tr('混合端口')]].map(([k,t])=>`<div class="line">${t}<strong>${cfg[k]||tr('关闭')}</strong></div>`).join('')+
  `<div class="line">${tr('本地监听端口')}${btn('ports',tr('修改端口'))}</div></div><div class="table">`+
@@ -696,7 +828,7 @@ function refreshUsage(){
   if(Date.now()-(p.usage?.checked||0)*1000<15*60000||Date.now()-(usageFailures.get(p.uid)||0)<60000)continue;
   usageRequests.add(p.uid);
   const previous=snapshotTime(p.usage);
-  const current=()=>profiles.items?.find(item=>item.uid===p.uid&&item.url===p.url);
+  const current=()=>profiles.items?.find(item=>item.uid===p.uid&&item.type===p.type);
   send(profilePath(p.uid)+'/usage','POST',null).then(u=>{
    if(!u?.checked)throw Error();
    const item=current();
@@ -723,12 +855,14 @@ function render(){
  $('heading').textContent=names[page];
  document.querySelectorAll('aside button').forEach(b=>b.classList.toggle('active',b.dataset.action===page));
  let actions='',html='';
- statsMarkup='';listMarkup='';
- if(page==='home'){html=home();actions=btn('apps',icon('apps')+tr('应用分流 · ')+appModes[savedApps.mode][0],'','routeLink')+btn('refresh',icon('refresh')+tr('刷新状态'))}
+ listMarkup='';
+ if(page==='home'){html=runtime.protected?privacyRow()+'<div class="hero"><div class="card scene" id="proxy">'+control()+'</div><div class="card stats" id="stats"></div></div>':home();actions=btn('apps',icon('apps')+tr('应用分流 · ')+appModes[savedApps.mode][0],'','routeLink')+btn('refresh',icon('refresh')+tr('刷新状态'))}
+ else if(runtime.protected&&['nodes','apps','chain'].includes(page)){html=privacyRow()+empty(tr('请先在「安全」中关闭本次网络保护'))}
  else if(page==='chain'){
   actions=chain.enabled?btn('stopChain',tr('关闭链式代理'),'','danger'):btn('profiles',tr('管理订阅'));
   html=chainView();
  }
+ else if(page==='security'){actions=btn('refresh',icon('refresh')+tr('刷新状态'));html=securityView()}
  else if(page==='nodes'&&info.chain){html=chainSummary()}
  else if(page==='apps'){html=appsView()}
  else if(page==='settings'){actions=btn('restart',icon('refresh')+tr('重启内核'));html=settings()}
@@ -748,10 +882,10 @@ function render(){
   html+=`<div class="filter"><input type="search" id="search" placeholder="${tr('搜索')}${names[page]}" value="${esc(query)}"><span class="muted">${page==='nodes'?selectionCaption():page==='rules'?rules.length+tr(' 条规则'):''}</span>${page==='nodes'&&group()?.fixed?btn('auto',tr('恢复自动选择')):''}</div><div id="list">${listMarkup}</div>`;
  }
  $('actions').innerHTML=actions;$('view').innerHTML=html;indexDelayButtons();
- if(page==='apps')updateAppList();
- if(page==='chain')paintChainChoices();
+ if(page==='apps'&&!runtime.protected)updateAppList();
+ if(page==='chain'&&!runtime.protected)paintChainChoices();
  if($('stats'))stats();
- paintTun();paintUpdates();animateView();
+ paintTun();paintPrivacy();paintUpdates();animateView();
 }
 function runtimeOptions(){
  return {overview:page==='home',logs:page==='logs',since:logRevision};
@@ -766,29 +900,38 @@ function acceptLogs(state){
 }
 async function refresh(){
  viewRevision++;
- runtime=await invoke('get_runtime_state',runtimeOptions());status();
+ const ready=invoke('get_runtime_state',runtimeOptions());
  const revision=tunRevision,needsTun=page==='home'||page==='apps'||page==='chain';
  if(needsTun||page==='nodes'){
-  const [nextInfo,nextSys,nextTun,routing,selection]=await Promise.all([
-   get('/api/clash-info'+(page==='apps'?'':'?regions=true')),page==='home'?runtime.proxy:page==='nodes'?null:get('/api/system-proxy'),
-   !needsTun||tunRequest?null:get('/api/core/tun'),
-   needsTun?get('/api/app-routing'):null,page==='chain'?get('/api/proxy-chain'):null
+  // Read local preferences while the bridge waits for core startup. Only
+  // query the live adapter after startup has finished restoring its state.
+  const [state,nextInfo,nextSys,nextTun,routing,selection]=await Promise.all([
+   ready,get('/api/clash-info'+(page==='apps'?'':'?regions=true')),
+   page==='home'?ready.then(s=>s.proxy):page==='nodes'?null:get('/api/system-proxy'),
+   !needsTun||tunRequest?null:ready.then(s=>s.protected||s.core==='starting'?null:get('/api/core/tun')),
+   get('/api/app-routing'),page==='chain'?get('/api/proxy-chain'):null,
+   page==='apps'?loadRunningApps():null
   ]);
+  runtime=state;status();
   if(routing)savedApps=routing;
   if(selection)chain=selection;
   info=nextInfo;if(nextSys)sys=nextSys;
   if(nextTun&&!tunRequest&&revision===tunRevision)updateTun(nextTun);
- }
+ }else if(page==='security'){
+  [runtime,privacy]=await Promise.all([ready,get('/api/privacy')]);
+  runtime.protected=privacy.active;status();
+ }else{runtime=await ready;status()}
+ if(runtime.protected&&['nodes','apps','chain'].includes(page)){draftApps=null;draftHops=null;return render()}
  if(page==='apps'){
-  if(!draftApps)draftApps=structuredClone(savedApps);
-  await loadRunningApps();
+  if(!draftApps){draftApps=structuredClone(savedApps);exitDrafts={}}
+  if(draftApps.mode==='games'&&draftApps.exit?.adapter)await loadAdapters();
  }
  if(page==='chain'){
   if(chainDelay===-1)chainDelay=null;
   if(!draftHops)draftHops=[...chain.hops];
  }
  if(page==='home'||page==='nodes'){
-  if(runtime.coreHealthy&&!info.chain){
+  if(runtime.coreHealthy&&!info.chain&&!runtime.protected){
    try{await readNodes()}catch(e){model={};groups=[];notice(tr('节点加载失败，请刷新重试'))}
   }else{model={};groups=[]}
  }
@@ -805,7 +948,7 @@ async function refresh(){
  if(page==='profiles')refreshUsage();
 }
 function dialog(title,content,ok,fn){
- $('dialogTitle').textContent=title;$('content').innerHTML=content;$('confirm').textContent=ok;
+ $('confirm').disabled=false;$('dialogTitle').textContent=title;$('content').innerHTML=content;$('confirm').textContent=ok;
  $('form').onsubmit=e=>{e.preventDefault();const data=new FormData(e.target);$('modal').close();run(()=>fn(data))};
  $('modal').showModal();
 }
@@ -813,13 +956,14 @@ const confirmAction=(title,msg,fn)=>dialog(title,'<p>'+esc(msg)+'</p>',tr('确�
 // Configuration changes can wait for providers or the Windows adapter.
 // Keep navigation independent while serializing conflicting writes.
 let changing='',refreshQueued=false;
-const writes=new Set(['tun','forgetTun','mode','proxy','restart','saveApps','applyChain','stopChain','activate','update','delete','import','local','ports','option','pick','auto','probeChain','batch','delay']);
+const writes=new Set(['privacy','tun','forgetTun','mode','proxy','restart','saveApps','applyChain','stopChain','activate','update','delete','import','local','ports','option','pick','auto','probeChain','batch','delay']);
 function paintChange(){
  const progress=$('switchProgress');
  progress.hidden=!changing;
- const labels={accelerator:'正在切换加速器优先模式…',chain:'正在应用链路…',activate:'正在切换订阅…',update:'正在更新订阅…',import:'正在导入配置…',apps:'正在应用分流设置…'};
+ const labels={privacy:'正在切换网络保护…',accelerator:'正在切换加速器优先模式…',chain:'正在应用链路…',activate:'正在切换订阅…',update:'正在更新订阅…',import:'正在导入配置…',apps:'正在应用分流设置…'};
  progress.textContent=changing?tr(labels[changing]):'';
  document.body.classList.toggle('switching',!!changing);
+ paintPrivacy();
  if($('acceleratorMode'))$('acceleratorMode').disabled=!!changing||tunBusy();
 }
 function startChange(kind,fn){
@@ -855,7 +999,7 @@ async function test(n,generation=testGeneration){
  showDelay(n,-1);
  let ms=0;
  try{
-  const result=await invoke('plugin:mihomo|delay_proxy_by_name',{proxyName:n,testUrl:'http://cp.cloudflare.com/generate_204',timeout:8000,signal:probeSession.signal});
+  const result=await invoke('plugin:mihomo|delay_proxy_by_name',{proxyName:n,testUrl:'https://cp.cloudflare.com/generate_204',timeout:8000,signal:probeSession.signal});
   ms=result.delay||0;
  }catch{}
  if(generation===testGeneration)showDelay(n,ms);
@@ -890,17 +1034,19 @@ async function profileAction(a,id){
  notice(({delete:tr('配置已删除'),activate:tr('配置已启用'),update:tr('配置已更新')})[a]);
 }
 async function action(a,v){
- if(page==='chain'&&Object.hasOwn(names,a)){
+ if(a==='gameSetup'){if(runtime.protected)return action('security');await action('apps');return routingAction('appMode','games')}
+ if(page==='chain'&&!runtime.protected&&Object.hasOwn(names,a)){
   if(a===page)return;
   if(changing!=='chain'&&chainDirty())return confirmAction(tr('放弃未保存的修改？'),tr('离开后将保留上次应用的链路。'),()=>{draftHops=null;return action(a,v)});
   draftHops=null;chainQuery='';chainDelay=null;chainLimit=100;
  }
- if(page==='apps'&&Object.hasOwn(names,a)){
+ if(page==='apps'&&!runtime.protected&&Object.hasOwn(names,a)){
   if(a===page)return;
   if(changing!=='apps'&&appDirty())return confirmAction(tr('放弃未保存的修改？'),tr('离开后将保留上次应用的名单。'),()=>{draftApps=null;return action(a,v)});
-  draftApps=null;appSearch='';
+  draftApps=null;exitDrafts={};editHelpers=false;appSearch='';
  }
  if(Object.hasOwn(names,a)){if(a==='home'&&info.mode==='global')groupName='GLOBAL';page=a;query='';limit=200;
+  if(page!=='security')privacy=null;
   if(page!=='profiles')profiles={};
   if(page!=='connections'){connections=[];connectionRevision=undefined}
   if(page!=='rules')rules=[];
@@ -908,6 +1054,11 @@ async function action(a,v){
   if(page!=='home'&&page!=='nodes'){model={};groups=[]}
   document.querySelector('main').scrollTop=0;return refresh()}
  if(a==='cancel')return $('modal').close();
+ if(a==='privacy')return privacyDialog();
+ if(a==='blockHttp'&&page==='security'&&!privacy.active&&!changing){
+  privacyDraft.blockHttp=!privacyDraft.blockHttp;
+  $('blockHttp').setAttribute('aria-checked',String(privacyDraft.blockHttp));return;
+ }
  if(page==='apps'&&changing==='apps')return notice(tr('正在应用配置，请稍后再操作'));
  if(page==='apps')return routingAction(a,v);
  if(page==='chain')return chainAction(a,v);
@@ -967,9 +1118,9 @@ async function action(a,v){
  if(a==='activate'||a==='update')return startChange(a,()=>profileAction(a,v));
  if(a==='import'||a==='local'){
   const remote=a==='import';
-  return dialog(remote?tr('添加订阅'):tr('本地配置'),`<label>${tr('名称')}<input name="name" placeholder="${tr('选填')}"></label>`+(remote?`<label>${tr('订阅链接')}<input name="url" type="url" required autocomplete="off" placeholder="https://"></label>`:`<label>${tr('选择 YAML 文件')}<input name="file" type="file" accept=".yml,.yaml"></label><label>${tr('或粘贴配置')}<textarea name="content"></textarea></label>`),tr('导入'),async data=>{
+  return dialog(remote?tr('添加订阅'):tr('本地配置'),`<label>${tr('名称')}<input name="name" placeholder="${tr('选填')}"></label>`+(remote?`<label>${tr('订阅链接')}<input name="url" type="url" required autocomplete="off" spellcheck="false" placeholder="https://"></label><small>${tr('外部订阅必须使用 HTTPS，仅本机回环地址允许 HTTP')}</small><label class="subscriptionProxy"><input type="checkbox" name="selfProxy">${tr('通过本机 Meow 下载和更新')}</label><small>${tr('遵循当前分流规则，代理不可用时停止下载。')}</small>`:`<label>${tr('选择 YAML 文件')}<input name="file" type="file" accept=".yml,.yaml"></label><label>${tr('或粘贴配置')}<textarea name="content"></textarea></label>`),tr('导入'),async data=>{
    const payload={name:data.get('name').trim(),option:{with_proxy:false}};
-   if(remote){const url=new URL(data.get('url'));if(!/^https?:$/.test(url.protocol))throw Error(tr('需要 HTTP 或 HTTPS 链接'));payload.url=url.href;payload.name||=url.hostname}
+   if(remote){const url=new URL(data.get('url'));if(!/^https?:$/.test(url.protocol))throw Error(tr('需要 HTTP 或 HTTPS 链接'));payload.url=url.href;payload.name||=url.hostname;if(data.get('selfProxy'))payload.option.self_proxy=true}
    else{const f=data.get('file');payload.content=f.size?await f.text():data.get('content').trim();if(!payload.content)throw Error(tr('请选择文件或粘贴配置'));payload.name||=f.name||tr('本地配置')}
    startChange('import',async()=>{
     await send('/api/profiles','POST',payload);
@@ -982,22 +1133,27 @@ document.addEventListener('click',e=>{
  const b=e.target.closest('[data-action]');if(!b||busy)return;
  const {action:a,value:v}=b.dataset;
  if(changing&&(writes.has(a)||/^(hop|resetChain)/.test(a)))return notice(tr('正在应用配置，请稍后再操作'));
+ if(runtime.protected&&['tun','forgetTun','mode','restart','saveApps','applyChain','stopChain','activate','ports','option','pick','auto','batch','delay','release'].includes(a))return notice(tr('请先在「安全」中关闭本次网络保护'));
  if(a==='language')return chooseLanguage();
  if(a==='checkVersion')return void checkVersion(true);
  if(a==='repository')return void openRelease(true);
  if(a==='release')return void openRelease();
  if(a==='snooze'){updates.snoozed=true;return paintUpdates()}
  if(a==='tun'||a==='forgetTun')return void switchTun(a==='tun'&&!tun.enable);
- if(tunBusy()&&['mode','restart','saveApps','applyChain','stopChain','activate','update','ports','option','delete','import','local','proxy'].includes(a))return notice(tr('TUN 正在切换，请稍后再更改内核配置'));
+ if(tunBusy()&&['privacy','mode','restart','saveApps','applyChain','stopChain','activate','update','ports','option','delete','import','local','proxy'].includes(a))return notice(tr('TUN 正在切换，请稍后再更改内核配置'));
  if(a==='probeChain')return void probeChain();
  if(a==='delay')return void test(v);
  if(a==='batch')return void testAll();
  run(()=>action(a,v));
 });
-document.addEventListener('input',e=>{if(e.target.id==='chainSearch'){chainQuery=e.target.value;chainLimit=100;paintChainChoices()}if(e.target.id==='search'){query=e.target.value;limit=200;renderList()}});
+document.addEventListener('input',e=>{
+ if(e.target.id==='privacyDeny')privacyDraft.deny=e.target.value;
+ if(e.target.id==='chainSearch'){chainQuery=e.target.value;chainLimit=100;paintChainChoices()}if(e.target.id==='search'){query=e.target.value;limit=200;renderList()}});
 document.addEventListener('change',e=>{
+ if(e.target.id==='privacyNode')privacyDraft.node=e.target.value;
  if(e.target.id==='acceleratorMode')return changeAccelerator(e.target);
  if(e.target.id==='stack'){
+ if(runtime.protected){e.target.value=cfg.tun?.stack||'system';return notice(tr('请先在「安全」中关闭本次网络保护'))}
  if(changing){e.target.value=cfg.tun?.stack||'system';return notice(tr('正在应用配置，请稍后再操作'))}
  if(tunBusy()){e.target.value=cfg.tun?.stack||'system';return notice(tr('TUN 正在切换，请稍后再更改协议栈'))}
  run(()=>patch({tun:{stack:e.target.value}}));
@@ -1024,10 +1180,10 @@ async function poll(){
   }
   const state=await invoke('get_runtime_state',runtimeOptions());
   if(stale())return;
-  if(state.coreHealthy!==runtime.coreHealthy)return void run(refresh);
+  if(state.core!==runtime.core||state.coreHealthy!==runtime.coreHealthy||state.protected!==runtime.protected)return void run(refresh);
   if(state.coreHealthy)$('warning').hidden=true;
   if(page==='home'){
-   if(!tunRequest&&!tunBusy()&&tun.accelerator&&['active','mode','error'].some(k=>state.accelerator[k]!==tun.accelerator[k]))return void run(refresh);
+   if(!runtime.protected&&!tunRequest&&!tunBusy()&&tun.accelerator&&['active','mode','error'].some(k=>state.accelerator[k]!==tun.accelerator[k]))return void run(refresh);
    if(state.proxy&&['managed','enabled','pac','server'].some(k=>state.proxy[k]!==sys[k])){
     sys=state.proxy;$('proxy').innerHTML=control();paintTun();
    }

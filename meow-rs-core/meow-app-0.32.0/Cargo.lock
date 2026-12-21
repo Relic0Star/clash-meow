@@ -2238,8 +2238,6 @@ dependencies = [
 [[package]]
 name = "meow-common"
 version = "0.32.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3fd253018197d46a7ddf1234a2882d0d0bdbbadeef30027b21380ed6167f968"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2341,8 +2339,6 @@ dependencies = [
 [[package]]
 name = "meow-listener"
 version = "0.32.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaac0f238c5c162df185587cba2104d5e2ce9c6c105377283be86c19989c1396"
 dependencies = [
  "base64 0.22.1",
  "boring",

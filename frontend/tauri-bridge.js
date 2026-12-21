@@ -27,9 +27,9 @@
     });
     return { meow: entries };
   };
-  // Start once per UI load. The headless manager stays idle until a UI or API requests it.
-  // All initial queries share the same readiness check. Later polls never undo an explicit stop.
-  let startup = send('/api/core/start').catch(error => console.warn('[Meow] 启动失败', error));
+  // Windows owns the child independently of the disposable WebView. Browser
+  // clients of the headless manager still start it on their first request.
+  let startup = window.__MEOW_DESKTOP__ ? Promise.resolve() : send('/api/core/start').catch(error => console.warn('[Meow] 启动失败', error));
   const coreGet = async (path,signal) => {
     await startup;
     return get(path,signal);
@@ -127,7 +127,7 @@
       }
       const s = await coreGet('/api/ui/runtime' + (query.toString() ? '?' + query : ''));
       return {
-        proxy:s.proxy, accelerator:s.accelerator??{mode:'off',active:false,error:null}, traffic:s.traffic, logs:s.logs, revision:s.revision, append:s.append, retained:s.retained,
+        protected:!!s.protected, proxy:s.proxy, accelerator:s.accelerator??{mode:'off',active:false,error:null}, traffic:s.traffic, logs:s.logs, revision:s.revision, append:s.append, retained:s.retained,
         core: s.core, coreHealthy: s.healthy, mode: s.healthy ? 'Sidecar' : 'NotRunning',
         coreFailure: s.error ? { kind: 'startFailed', detail: s.error } : null,
         service: 'unavailable', serviceUnavailableReason: null, pendingAction: null,
@@ -233,7 +233,7 @@
     enhance_profiles: async () => ({status:'valid',errors:[]}),
     patch_profiles_config: async ({profiles}) => { if(profiles?.current) { const p=(await profileList()).items.find(x=>x.uid===profiles.current); if(p) await activateProfile(p.uid); } return {status:'valid',errors:[]}; },
     reorder_profile: async ({activeId,overId}) => { const items=(await profileList()).items; const active=items.find(x=>x.uid===activeId||x.index===String(activeId)); const over=items.find(x=>x.uid===overId||x.index===String(overId)); return active&&over ? send('/api/profiles/reorder','PUT',{active_id:active.uid,over_id:over.uid}) : null; },
-    update_profile: async ({index,option}) => { const items=(await profileList()).items; const p=items.find(x=>x.uid===index||x.index===String(index)); if(!p) throw new Error('找不到指定配置'); if(!p.url) throw new Error('此配置未保存订阅链接，无法更新'); return send(`/api/profiles/${encodeURIComponent(p.uid)}/update`,'POST',{option}); },
+    update_profile: async ({index,option}) => { const items=(await profileList()).items; const p=items.find(x=>x.uid===index||x.index===String(index)); if(!p) throw new Error('找不到指定配置'); if(p.type!=='remote') throw new Error('此配置未保存订阅链接，无法更新'); return send(`/api/profiles/${encodeURIComponent(p.uid)}/update`,'POST',{option}); },
     patch_profile: async ({index,profile}) => { const items=(await profileList()).items; const p=items.find(x=>x.uid===index||x.index===String(index)); if(!p) throw new Error('找不到指定配置'); return send(`/api/profiles/${encodeURIComponent(p.uid)}`,'PATCH',{name:profile?.name,url:profile?.url,option:profile?.option}); },
     delete_profile: async ({index}) => { const p=(await profileList()).items.find(x=>x.uid===index||x.index===String(index)); return p ? send(`/api/profiles/${encodeURIComponent(p.uid)}`,'DELETE') : null; },
     get_core_startup_error: async () => { const s=await coreGet('/api/state'); return s.error?{kind:'startFailed',detail:s.error}:null; },

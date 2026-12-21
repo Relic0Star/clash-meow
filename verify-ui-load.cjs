@@ -67,7 +67,11 @@ async function free(){
    assert.equal(await p.locator('.node.selected .pick').getAttribute('data-value'),names[2499]);
    const calls=await p.evaluate(async()=>{
     const original=window.fetch;let calls=0;
-    window.fetch=(u,...a)=>String(u).includes('/delay?')?(calls++,Promise.resolve(Response.json({delay:36}))):original(u,...a);
+    window.fetch=(u,...a)=>{
+     if(!String(u).includes('/delay?'))return original(u,...a);
+     if(!new URL(u).searchParams.get('url')?.startsWith('https://'))throw Error('Unencrypted delay target');
+     calls++;return Promise.resolve(Response.json({delay:36}));
+    };
     document.querySelector('#actions [data-action=batch]').click();
     const deadline=performance.now()+12000;
     while(calls<3000&&performance.now()<deadline)await new Promise(r=>setTimeout(r,10));
@@ -81,10 +85,12 @@ async function free(){
   let release,started;const gate=new Promise(r=>release=r),inFlight=new Promise(r=>started=r);
   await p.route('**/api/profiles',async r=>{
    if(r.request().method()==='GET')return r.continue();
-   started();await gate;await r.fulfill({json:{status:'success'}});
+   started(r.request().postDataJSON());await gate;await r.fulfill({json:{status:'success'}});
   });
   await p.fill('#content input[name=url]','https://example.test/test');
-  await p.locator('#confirm').click();await inFlight;
+  if(!baseline)await p.check('#content input[name=selfProxy]');
+  await p.locator('#confirm').click();const payload=await inFlight;
+  if(!baseline)assert.equal(payload.option.self_proxy,true);
   const blocked=await p.locator('body').evaluate(el=>el.classList.contains('pending'));
   try{
    console.log('Sidebar blocked during slow import:',blocked);

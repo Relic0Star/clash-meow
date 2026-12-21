@@ -98,6 +98,9 @@ async fn fetch_release(client: &reqwest::Client, endpoint: &str) -> Result<Relea
 // name from the caller, a profile or the remote release metadata.
 fn client() -> Result<reqwest::Client, Error> {
     let mut builder = reqwest::Client::builder()
+        .https_only(true)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .referer(false)
         .user_agent(concat!("Clash-Meow/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))

@@ -16,7 +16,7 @@ pub(super) enum Mode {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 pub(super) struct Snapshot {
-    mode: Mode,
+    pub(super) mode: Mode,
     pub(super) active: bool,
     error: Option<&'static str>,
 }
@@ -115,6 +115,15 @@ pub(super) async fn update(
     Json(Choice { mode }): Json<Choice>,
 ) -> Result<Json<Snapshot>, ApiError> {
     let _lock = state.config_change.lock().await;
+    state.privacy.check_idle()?;
+    if mode != Mode::Off
+        && crate::app_routing::Routing::load(&state.config_path)
+            .map_err(internal_error)?
+            .mode
+            == crate::app_routing::Mode::Games
+    {
+        return Err((StatusCode::CONFLICT, "请先关闭游戏分流".into()));
+    }
     let target = match mode {
         Mode::Off => false,
         Mode::Always => true,
@@ -314,6 +323,67 @@ fn external_route(ip: std::net::Ipv4Addr, bits: u8) -> bool {
         || ip.is_link_local()
         || (a == 100 && (64..=127).contains(&b))
         || (a == 198 && matches!(b, 18 | 19)))
+}
+
+pub(super) async fn adapters(State(state): State<AppState>) -> Result<Json<Vec<String>>, ApiError> {
+    let device = state
+        .config
+        .read()
+        .await
+        .tun
+        .as_ref()
+        .map(|t| t.device.clone())
+        .unwrap_or_default();
+    tokio::task::spawn_blocking(move || virtual_adapters(&device))
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(internal_error)
+}
+
+#[cfg(not(windows))]
+fn virtual_adapters(_: &str) -> anyhow::Result<Vec<String>> {
+    Ok(vec![])
+}
+
+#[cfg(windows)]
+fn virtual_adapters(own: &str) -> anyhow::Result<Vec<String>> {
+    use windows::Win32::NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp};
+    let mut table = std::ptr::null_mut();
+    unsafe { GetIfTable2(&mut table) }.ok()?;
+    anyhow::ensure!(!table.is_null(), "无法读取网卡");
+    // Windows owns the variable-length table. Copy aliases before freeing it.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
+            (*table).NumEntries as usize,
+        )
+    };
+    let mut names: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.OperStatus == IfOperStatusUp
+                && row.Type != IF_TYPE_SOFTWARE_LOOPBACK
+                && row.InterfaceAndOperStatusFlags._bitfield & 1 == 0
+        })
+        .map(|row| {
+            String::from_utf16_lossy(
+                &row.Alias[..row
+                    .Alias
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(row.Alias.len())],
+            )
+        })
+        .filter(|name| {
+            !name.is_empty()
+                && !name.eq_ignore_ascii_case(own)
+                && !name.eq_ignore_ascii_case("MeowTun")
+        })
+        .collect();
+    unsafe { FreeMibTable(table.cast()) }
+    names.sort();
+    Ok(names)
 }
 
 #[cfg(windows)]

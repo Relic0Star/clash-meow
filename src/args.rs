@@ -24,7 +24,7 @@ pub struct Args {
     #[arg(long)]
     pub headless: bool,
 
-    /// Override the loopback management port for an isolated headless instance.
-    #[arg(long, requires = "headless", value_parser = clap::value_parser!(u16).range(1..))]
+    /// Override the loopback management port for an isolated instance.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub api_port: Option<u16>,
 }

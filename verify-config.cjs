@@ -12,8 +12,16 @@ async function unused(){const s=net.createServer(),p=await listen(s);await new P
  const conf='mode: Rule\nmixed-port: '+mixed+'\nexternal-controller: 127.0.0.1:'+ctl+'\nallow-lan: false\ndns:\n  enable: false\n  default-nameserver: [1.1.1.1]\n  fallback-filter: {geoip: false}\nproxies:\n  - {name: Test, type: http, server: 127.0.0.1, port: 1}\nproxy-groups:\n  - {name: Pick, type: select, proxies: [DIRECT, Test], hidden: true}\nrules: ["MATCH,DIRECT"]\n';
  const invalid=conf.replace('MATCH,DIRECT','INVALID-RULE-TYPE,example.test,DIRECT');
  let remote=conf,agent='',owned=false,blockNext=null;
+ let referrer,following=0,loopCount=0;
+ const target=http.createServer((req,res)=>{following++;res.end(conf)});
+ const other='http://127.0.0.1:'+await listen(target)+'/other';
  let usage='upload=0; download=1073741824; total=4294967296; expire=1950000000';
  const source=http.createServer((req,res)=>{
+  if(req.url.startsWith('/jump?')){res.writeHead(302,{Location:'/profile'});res.end();return}
+  if(req.url==='/cross'){res.writeHead(302,{Location:other});res.end();return}
+  if(req.url==='/loop'){loopCount++;res.writeHead(302,{Location:'/loop'});res.end();return}
+  if(req.url==='/big'){res.writeHead(200,{'Content-Length':33554433});res.flushHeaders();res.end();return}
+  referrer=req.headers.referer;
   agent=req.headers['user-agent'];
   res.setHeader('Content-Disposition',"attachment; filename*=UTF-8''Example%20Network.yaml");
   if(usage)res.setHeader('Subscription-Userinfo',usage);
@@ -23,7 +31,10 @@ async function unused(){const s=net.createServer(),p=await listen(s);await new P
  });
  const url='http://127.0.0.1:'+await listen(source)+'/profile';
  const occupied=net.createServer(s=>s.destroy()),busyPort=await listen(occupied);
- fs.writeFileSync(file,conf);
+ let firstHop='';
+ target.on('connect',(req,s)=>{firstHop=req.url;s.on('error',e=>{if(e.code!=='ECONNRESET')throw e});s.end('HTTP/1.1 502 Rejected\r\nConnection: close\r\n\r\n')});
+ const startup=conf.replace('port: 1}', 'port: '+target.address().port+'}').replace('["MATCH,DIRECT"]','["DOMAIN,fixture.invalid,Test","MATCH,DIRECT"]');
+ fs.writeFileSync(file,startup);
  const child=spawn(path.join(dir,'clash-meow.exe'),['--headless','--config',file,'--api-port',String(manager)],{cwd,env:{...process.env,LOCALAPPDATA:cwd},windowsHide:true,stdio:'ignore'});
  const api=async(route,method='GET',body)=>{
   const r=await fetch(origin+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(40000)});
@@ -39,8 +50,59 @@ async function unused(){const s=net.createServer(),p=await listen(s);await new P
  };
  try{
   for(let i=0;i<80;i++){try{if((await api('/api/clash-info')).mixed_port===mixed){owned=true;break}}catch{}if(child.exitCode!==null)break;await sleep(100)}
-  assert(owned,'manager did not start');await boot();
+  assert(owned,'manager did not start');
+  const viaMeow=()=>api('/api/profiles','POST',{url:'https://fixture.invalid/sub?token=fixture-only-secret',option:{self_proxy:true,timeout_seconds:3}});
+  if(!process.argv.includes('--baseline'))await assert.rejects(viaMeow(),/503.*代理/);
+  await boot();
+  if(!process.argv.includes('--baseline')){
+   await assert.rejects(viaMeow(),/502/);
+   assert.equal(firstHop,'fixture.invalid:443');
+   console.log('PASS self proxy requires a live core and follows its configured transport');
+  }
   const first=(await profiles()).current,base=fs.readFileSync(file,'utf8');
+  if(!process.argv.includes('--baseline')){
+   const fetchProfile=(link,option={})=>api('/api/profiles','POST',{name:link,url:link,option});
+   const baseUrl=new URL(url).origin;
+   const inline=baseUrl+'/jump?token=fixture-only-secret';
+   const imported=await fetchProfile(inline,{user_agent:'fixture-only-agent',proxy_url:'fixture-only-proxy'});
+   assert.equal(referrer,undefined);
+   for(const body of [imported,await profiles()])assert(!JSON.stringify(body).includes('fixture-only-'));
+   const entry=imported.id.id;
+   await api('/api/profiles/'+entry+'/update','POST',{});
+   assert.equal(agent,'fixture-only-agent');
+   assert.equal(referrer,undefined);
+   await assert.rejects(api('/api/profiles/'+entry,'PATCH',{url:'http://192.0.2.2/sub'}),/400.*HTTPS/);
+   await api('/api/profiles/'+entry,'DELETE');
+   await assert.rejects(fetchProfile('http://192.0.2.2/sub?token=fixture-only-secret'),/400.*HTTPS/);
+   await assert.rejects(fetchProfile(baseUrl+'/cross'),/502.*跳转/);assert.equal(following,0);
+   await assert.rejects(fetchProfile(baseUrl+'/loop'),/502.*跳转/);assert.equal(loopCount,6);
+   await assert.rejects(fetchProfile(baseUrl+'/big'),/413/);
+   await assert.rejects(api('/api/core/proxies/DIRECT/delay?url='+encodeURIComponent('http://192.0.2.2/test')),/400.*HTTPS/);
+   console.log('PASS redacted subscriptions, no Referer, HTTPS policy, redirect boundaries and size limit');
+   if(process.argv.includes('--tls')){
+    const https=require('node:https'),{execFileSync}=require('node:child_process');
+    const openssl=process.env.OPENSSL||path.join(process.env.ProgramFiles,'Git','usr','bin','openssl.exe');
+    execFileSync(openssl,['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1','-keyout','test.key','-out','test.crt'],{cwd,windowsHide:true,stdio:'ignore'});
+    let reads=0,handshakes=0;
+    const tls=https.createServer({cert:fs.readFileSync(path.join(cwd,'test.crt')),key:fs.readFileSync(path.join(cwd,'test.key'))},(req,res)=>{reads++;res.end(conf)});
+    tls.on('connection',()=>handshakes++);
+    try{
+     const testUrl='https://127.0.0.1:'+await listen(tls)+'/sub?token=fixture-only-secret';
+     for(const skip of [false,true]){
+      await assert.rejects(fetchProfile(testUrl,{danger_accept_invalid_certs:skip}),e=>e.message.startsWith('502')&&!e.message.includes('fixture-only'));
+     }
+     assert(handshakes>=2);assert.equal(reads,0);
+    }finally{tls.close()}
+    let connect='';
+    const proxy=http.createServer();proxy.on('connect',(req,s)=>{connect=req.url;s.end('HTTP/1.1 502 Rejected\r\nConnection: close\r\n\r\n')});
+    try{
+     const proxy_url='http://127.0.0.1:'+await listen(proxy);
+     await assert.rejects(fetchProfile('https://fixture.invalid/sub?token=fixture-only-secret',{with_proxy:true,proxy_url}),/502/);
+     assert.equal(connect,'fixture.invalid:443');
+    }finally{proxy.close()}
+    console.log('PASS untrusted TLS refused before HTTP, legacy bypass ignored, explicit CONNECT destination');
+   }
+  }
   const c=await api('/v1/config');
   assert.equal(c.mode,'rule');assert.equal(c.dns.enable,false);
   assert.equal(c.dns['fallback-filter'].geoip,false);assert.deepEqual(c.dns['default-nameserver'],['1.1.1.1']);
@@ -132,7 +194,7 @@ async function unused(){const s=net.createServer(),p=await listen(s);await new P
  }finally{
   if(owned)await api('/api/core/stop','POST').catch(()=>{});
   if(child.exitCode===null){const end=once(child,'exit');child.kill();await end}
-  source.close();occupied.close();
+  target.close();source.close();occupied.close();
   assert.equal(path.dirname(cwd),path.resolve(os.tmpdir()));assert.match(path.basename(cwd),/^meow-config-test-[a-z0-9]+$/i);
   fs.rmSync(cwd,{recursive:true,force:true,maxRetries:3});
  }

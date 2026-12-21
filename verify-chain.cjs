@@ -68,6 +68,10 @@ async function free(){const s=net.createServer(),p=await listen(s);await new Pro
   await assert.rejects(apply(['A','Broken','B']),/恢复/);
   assert.deepEqual((await api('/api/proxy-chain')).hops,['A','B']);
   await expect('A B target');await udp(false);
+  const driver={mode:'games',whitelist:[],blacklist:[],exit:'driver',games:['node.exe']};
+  await api('/api/app-routing','PUT',driver);await expect('A B target');await udp(true);
+  await api('/api/app-routing','PUT',{...driver,games:['curl.exe']});await expect('target');await udp(false);
+  await api('/api/app-routing','PUT',{mode:'off',whitelist:[],blacklist:[]});
   await apply(['C','B','A']);await expect('C B A target');
   const rules=(await api('/api/core/rules')).rules;
   assert.equal(rules[0].proxy,'REJECT');assert.equal(rules[1].proxy,opts.target);assert.equal(rules.at(-1).proxy,'REJECT');

@@ -79,6 +79,7 @@ async function freePort(){
    });
    console.log(label,result);
   };
+  await p.evaluate(()=>{window.chart=document.querySelector('#stats .chart');window.counter=document.querySelector('#stats .num')});
   await poll('overview idle');
   const clients=[];
   const connect=async()=>{
@@ -93,6 +94,11 @@ async function freePort(){
   const count=process.argv.includes('--large')?240:48;
   for(let i=0;i<count;i+=24)await Promise.all(Array.from({length:24},connect));
   await sleep(200);await poll('overview busy');
+  if(process.argv.includes('--retained')){
+   assert(await p.evaluate(()=>window.chart===document.querySelector('#stats .chart')&&window.counter===document.querySelector('#stats .num')));
+   assert(!/NaN|Infinity/.test(await p.innerHTML('#stats')));
+   console.log('PASS retained traffic chart and connection button');
+  }
   if(process.argv.includes('--resources')){
    // Restrict sampling to the test manager and its own Meow child.
    const kernelPid=Number(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',
@@ -121,6 +127,19 @@ async function freePort(){
    };
    const full=await read();
    assert.equal(full.connectionCount,count);assert.equal(full.connections.length,count);
+   const wire=Buffer.byteLength(JSON.stringify(full));
+   console.log('connection snapshot',{count,bytes:wire});
+   if(process.argv.includes('--compact')){
+    assert(wire<300*count);
+    const original=(await (await api('/api/core/connections')).json()).connections;
+    const publicRows=new Map(original.map(row=>[row.id,row]));
+    for(const row of full.connections){
+     const source=publicRows.get(row.id);
+     assert.ok(source&&Object.hasOwn(source,'upload'));
+     for(const key of ['host','destinationIP','destinationPort','network','process'])assert.deepEqual(row.metadata[key],source.metadata[key]);
+     assert.deepEqual(row.chains,source.chains);assert.equal(row.rule,source.rule);
+    }
+   }
    assert.match(full.revision,/^[a-f0-9]{16}$/);
    assert.equal((await read(full.revision)).connections,undefined);
    const before=full.uploadTotal;

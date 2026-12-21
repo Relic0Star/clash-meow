@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(existing_yaml);
 
-    // 先绑定本实例的管理端口，再打开 WebView。界面通过 /api/core/start 启动内核。
+    // Bind before starting the child. A second instance must not touch the active core.
     let api_server = ApiServer::new(
         "127.0.0.1",
         args.api_port.unwrap_or(9090),
@@ -63,11 +63,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(normalized_yaml);
     let listener =
         tokio::net::TcpListener::bind((api_server.host.as_str(), api_server.port)).await?;
+    let port = api_server.port;
     let shutdown = api_server.clone();
     #[cfg(windows)]
-    let warming = if !args.headless {
+    let desktop_boot = if !args.headless {
         let boot = api_server.clone();
-        Some(tokio::spawn(async move { boot.warm_saved_adapter().await }))
+        Some(tokio::spawn(async move { boot.start_desktop().await }))
     } else {
         None
     };
@@ -84,12 +85,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = if args.headless {
         tokio::signal::ctrl_c().await.map_err(Into::into)
     } else {
-        webview::run()
+        webview::run(port)
     };
     api_task.abort();
     let _ = api_task.await;
     #[cfg(windows)]
-    if let Some(task) = warming {
+    if let Some(task) = desktop_boot {
         let _ = task.await;
     }
     let managed = system_proxy::status().is_ok_and(|s| s.managed);

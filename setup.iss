@@ -1,5 +1,5 @@
 #define MyAppName "Clash Meow"
-#define MyAppVersion "0.1.5"
+#define MyAppVersion "0.1.13"
 #define MyAppExeName "clash-meow.exe"
 #define RepoURL "https://github.com/Relic0Star/clash-meow"
 #define PackageDir "clash-meow-windows-x64"

@@ -15,6 +15,7 @@ pub enum Mode {
     Off,
     Whitelist,
     Blacklist,
+    Games,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,6 +24,22 @@ pub struct Routing {
     pub mode: Mode,
     pub whitelist: Vec<String>,
     pub blacklist: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub games: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accelerators: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<GameExit>,
+}
+
+pub const GAME: &str = "MEOW-GAME";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum GameExit {
+    Driver,
+    Adapter(String),
+    Socks(u16),
 }
 
 fn path(config: &Path) -> PathBuf {
@@ -49,10 +66,56 @@ fn normalize(names: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn process_predicate<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
+    // Quote both the rule grammar and regex metacharacters (including commas
+    // and parentheses). The Meow process regex matcher ignores case.
+    let alternatives = names
+        .into_iter()
+        .map(|name| {
+            let mut encoded = String::new();
+            for c in name.chars() {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii() {
+                    encoded.push(c);
+                } else {
+                    encoded.push_str(&format!("\\x{:02x}", c as u32));
+                }
+            }
+            encoded
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    format!("PROCESS-NAME-REGEX,^(?:{alternatives})$")
+}
+
 impl Routing {
     pub fn validate(&mut self) -> Result<()> {
         normalize(&mut self.whitelist)?;
         normalize(&mut self.blacklist)?;
+        normalize(&mut self.games)?;
+        normalize(&mut self.accelerators)?;
+        if self.mode == Mode::Games
+            && self
+                .games
+                .iter()
+                .any(|n| self.accelerators.binary_search(n).is_ok())
+        {
+            bail!("游戏与加速器进程不能重复");
+        }
+        if self.mode == Mode::Games && (self.games.is_empty() || self.exit.is_none()) {
+            bail!("请选择游戏进程和加速器出口");
+        }
+        match &self.exit {
+            Some(GameExit::Adapter(name))
+                if name.trim().is_empty()
+                    || name.trim() != name
+                    || name.len() > 1024
+                    || name.chars().any(char::is_control) =>
+            {
+                bail!("请选择有效的加速器网卡")
+            }
+            Some(GameExit::Socks(0)) => bail!("请输入有效的加速器端口"),
+            _ => {}
+        }
         Ok(())
     }
     pub fn load(config: &Path) -> Result<Self> {
@@ -78,55 +141,169 @@ impl Routing {
             Mode::Off => None,
             Mode::Whitelist => Some(&self.whitelist),
             Mode::Blacklist => Some(&self.blacklist),
+            Mode::Games => Some(&self.games),
         }
     }
 
-    fn effective(&self, base: &Config) -> Option<Config> {
-        let names = self.active()?;
-        if base.mode.eq_ignore_ascii_case("direct")
-            || (names.is_empty() && self.mode == Mode::Blacklist)
-        {
-            return None;
+    pub fn same_policy(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && self.active() == other.active()
+            && (self.mode != Mode::Games
+                || (self.exit == other.exit && self.accelerators == other.accelerators))
+    }
+
+    pub fn dedicated_exit(&self) -> bool {
+        self.mode == Mode::Games && !matches!(self.exit, Some(GameExit::Driver))
+    }
+
+    pub fn check_exit(&self, base: &Config) -> Result<()> {
+        if !self.dedicated_exit() {
+            return Ok(());
         }
+        if base.proxies.iter().flatten().any(|p| p.name == GAME)
+            || base
+                .proxy_groups
+                .iter()
+                .flatten()
+                .any(|g| g.name == GAME || g.proxies.iter().any(|n| n == GAME))
+        {
+            bail!("订阅与游戏出口名称冲突");
+        }
+        match &self.exit {
+            Some(GameExit::Adapter(name))
+                if name.eq_ignore_ascii_case("MeowTun")
+                    || base
+                        .tun
+                        .as_ref()
+                        .is_some_and(|t| name.eq_ignore_ascii_case(&t.device)) =>
+            {
+                bail!("不能使用 Clash 自身的网卡")
+            }
+            Some(GameExit::Socks(port))
+                if [
+                    base.port,
+                    base.socks_port,
+                    base.mixed_port.unwrap_or_default(),
+                    base.redir_port,
+                    base.tunnel_port,
+                ]
+                .contains(port) =>
+            {
+                bail!("加速器端口不能与 Clash 监听端口相同")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    // An empty whitelist is an explicit all-direct policy. An empty
+    // blacklist has no effect, including across mode changes.
+    pub fn has_policy(&self) -> bool {
+        self.mode != Mode::Off && (self.mode != Mode::Blacklist || !self.blacklist.is_empty())
+    }
+
+    pub fn needs_rules(&self, mode: &str) -> bool {
+        self.dedicated_exit() || (self.has_policy() && !mode.eq_ignore_ascii_case("direct"))
+    }
+
+    #[cfg(test)]
+    fn effective(&self, base: &Config) -> Option<Config> {
         let mut config = base.clone();
+        self.apply(&mut config).then_some(config)
+    }
+
+    fn apply(&self, config: &mut Config) -> bool {
+        if !self.needs_rules(&config.mode) {
+            return false;
+        }
+        let names = self.active().expect("active policy");
+        let global = config.mode.eq_ignore_ascii_case("global");
+        let direct = config.mode.eq_ignore_ascii_case("direct");
         // Global mode bypasses Meow's rule engine. Keep the GLOBAL selector as the
         // catch-all target behind the per-app exception instead.
         config.mode = "rule".to_owned();
-        let mut rules = if base.mode.eq_ignore_ascii_case("global") {
+        let mut rules = if global {
             vec!["MATCH,GLOBAL".to_owned()]
+        } else if direct {
+            vec!["MATCH,DIRECT".to_owned()]
         } else {
             config.rules.take().unwrap_or_default()
         };
         if names.is_empty() {
             rules = vec!["MATCH,DIRECT".to_owned()];
         } else {
-            // Quote both the rule grammar and regex metacharacters (including commas
-            // and parentheses). The Meow process regex matcher ignores case.
-            let alternatives = names
-                .iter()
-                .map(|name| {
-                    let mut encoded = String::new();
-                    for c in name.chars() {
-                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii() {
-                            encoded.push(c);
-                        } else {
-                            encoded.push_str(&format!("\\x{:02x}", c as u32));
-                        }
+            // Driver mode sends both lists to the same target. Match them
+            // once so unrelated traffic only traverses one process regex.
+            let predicate = if self.mode == Mode::Games && self.exit == Some(GameExit::Driver) {
+                process_predicate(names.iter().chain(&self.accelerators))
+            } else {
+                process_predicate(names)
+            };
+            let first = if self.dedicated_exit() {
+                let (kind, details) = match self.exit.as_ref().expect("validated game exit") {
+                    GameExit::Driver => unreachable!("driver needs no proxy"),
+                    GameExit::Socks(port) => (
+                        "socks5",
+                        [
+                            ("server".into(), "127.0.0.1".into()),
+                            ("port".into(), (*port).into()),
+                            ("udp".into(), true.into()),
+                        ]
+                        .into(),
+                    ),
+                    GameExit::Adapter(name) => (
+                        "direct",
+                        [("interface-name".into(), name.clone().into())].into(),
+                    ),
+                };
+                for group in config.proxy_groups.iter_mut().flatten() {
+                    if group
+                        .options
+                        .get("include-all-proxies")
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                    {
+                        group.exclude_filter = Some(
+                            match group.exclude_filter.take().filter(|s| !s.is_empty()) {
+                                Some(old) => format!("(?:{old})|^{GAME}$"),
+                                None => format!("^{GAME}$"),
+                            },
+                        );
                     }
-                    encoded
-                })
-                .collect::<Vec<_>>()
-                .join("|");
-            let predicate = format!("PROCESS-NAME-REGEX,^(?:{alternatives})$");
-            let first = if self.mode == Mode::Whitelist {
+                }
+                if global
+                    && config.proxies.iter().flatten().next().is_none()
+                    && config.proxy_groups.iter().flatten().next().is_none()
+                {
+                    rules = vec!["MATCH,DIRECT".into()];
+                }
+                config
+                    .proxies
+                    .get_or_insert_with(Vec::new)
+                    .push(crate::config::ProxyConfig {
+                        name: GAME.into(),
+                        proxy_type: kind.into(),
+                        details,
+                    });
+                if !self.accelerators.is_empty() {
+                    rules.insert(
+                        0,
+                        format!("{},DIRECT", process_predicate(&self.accelerators)),
+                    );
+                }
+                // A skipped rule must not send the game to the normal proxy.
+                rules.insert(0, format!("{predicate},REJECT"));
+                format!("{predicate},{GAME}")
+            } else if self.mode == Mode::Whitelist {
                 format!("NOT,(({predicate})),DIRECT")
             } else {
+                // Driver mode lets the accelerator intercept the original connection.
+                // Anything it leaves to Meow must avoid subscription and relay nodes.
                 format!("{predicate},DIRECT")
             };
             rules.insert(0, first);
         }
         config.rules = Some(rules);
-        Some(config)
+        true
     }
 }
 
@@ -139,34 +316,37 @@ pub struct RuntimeFile {
 }
 
 // Cold starts and controller reloads must use identical routing and strictness.
-pub fn overlay_yaml(
-    base: &Config,
+pub fn runtime_yaml(
+    mut config: Config,
     selection: &crate::proxy_chain::Chain,
     routing: &Routing,
-) -> Result<Option<String>> {
-    let chain = selection.effective(base)?;
-    let routed = routing.effective(chain.as_ref().unwrap_or(base));
-    let Some(effective) = routed.as_ref().or(chain.as_ref()) else {
-        return Ok(None);
-    };
+) -> Result<String> {
+    routing.check_exit(&config)?;
+    selection.apply(&mut config)?;
+    let routed = routing.apply(&mut config);
     let mut yaml = String::new();
-    if chain.is_some() {
+    if selection.enabled || routing.dedicated_exit() {
         yaml.push_str("strict: true\n");
     }
-    if routed.is_some() {
+    if routed && routing.active().is_some_and(|names| !names.is_empty()) {
         yaml.push_str("find-process-mode: always\n");
     }
-    yaml.push_str(&serde_yaml::to_string(effective)?);
-    Ok(Some(yaml))
+    yaml.push_str(&serde_yaml::to_string(&config)?);
+    Ok(yaml)
 }
 
 impl RuntimeFile {
     pub fn prepare(base: &Config, config_path: &Path) -> Result<Option<Self>> {
         let routing = Routing::load(config_path)?;
         let chain = crate::proxy_chain::Chain::load(config_path)?;
-        let Some(yaml) = overlay_yaml(base, &chain, &routing)? else {
+        if !chain.enabled && !routing.needs_rules(&base.mode) {
             return Ok(None);
-        };
+        }
+        let yaml = runtime_yaml(base.clone(), &chain, &routing)?;
+        Self::create(config_path, &yaml).map(Some)
+    }
+
+    pub fn create(config_path: &Path, yaml: &str) -> Result<Self> {
         let path = config_path.with_file_name(format!(".meow-runtime-{}.yaml", std::process::id()));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -184,11 +364,11 @@ impl RuntimeFile {
         let mut file = options.open(&path).context("无法创建内核运行配置")?;
         file.write_all(yaml.as_bytes())?;
         file.flush()?;
-        Ok(Some(Self {
+        Ok(Self {
             path,
             #[cfg(windows)]
             _file: file,
-        }))
+        })
     }
 }
 #[cfg(not(windows))]
@@ -245,6 +425,7 @@ mod tests {
             mode: Mode::Whitelist,
             whitelist: vec!["Test (1),a.exe".into(), "TEST (1),A.EXE".into()],
             blacklist: vec![],
+            ..Default::default()
         };
         routing.validate().unwrap();
         assert_eq!(routing.whitelist.len(), 1);
@@ -256,6 +437,81 @@ mod tests {
         routing.blacklist.push(r"C:\Windows\abc.exe".into());
         assert!(routing.validate().is_err());
     }
+    #[test]
+    fn game_overlay_precedes_chain_and_keeps_local_settings_private() {
+        let mut routing = Routing {
+            mode: Mode::Games,
+            games: vec!["Play.EXE".into()],
+            accelerators: vec!["tunnel.exe".into()],
+            exit: Some(GameExit::Adapter("Game Adapter".into())),
+            ..Default::default()
+        };
+        routing.validate().unwrap();
+        let base = Config {
+            rules: Some(vec!["NETWORK,UDP,REJECT".into(), "MATCH,MEOW-CHAIN".into()]),
+            ..Default::default()
+        };
+        let cfg = routing.effective(&base).unwrap();
+        let rules = cfg.rules.unwrap();
+        assert!(rules[0].ends_with(",MEOW-GAME"));
+        assert!(rules[1].ends_with(",REJECT"));
+        assert!(rules[2].ends_with(",DIRECT"));
+        assert_eq!(&rules[3..], base.rules.as_ref().unwrap());
+        assert_eq!(
+            cfg.proxies.unwrap().last().unwrap().details["interface-name"],
+            "Game Adapter"
+        );
+        routing.accelerators.push("PLAY.exe".into());
+        assert!(routing.validate().is_err());
+        routing.exit = Some(GameExit::Adapter("meowtun".into()));
+        assert!(routing.check_exit(&base).is_err());
+    }
+    #[test]
+    fn driver_needs_no_adapter_or_local_port() {
+        let mut routing:Routing=serde_json::from_str(r#"{"mode":"games","whitelist":[],"blacklist":[],"games":["Game.exe"],"accelerators":["Boost.exe"],"exit":"driver"}"#).unwrap();
+        routing.validate().unwrap();
+        let base = Config {
+            rules: Some(vec!["NETWORK,UDP,REJECT".into(), "MATCH,MEOW-CHAIN".into()]),
+            ..Default::default()
+        };
+        let config = routing.effective(&base).unwrap();
+        assert!(config.proxies.unwrap_or_default().is_empty());
+        let rules = config.rules.unwrap();
+        assert!(rules[0].contains("game") && rules[0].ends_with(",DIRECT"));
+        assert!(rules[0].contains("boost"));
+        assert_eq!(&rules[1..], base.rules.as_ref().unwrap());
+        let mut edited = routing.clone();
+        edited.whitelist.push("editor.exe".into());
+        assert!(routing.same_policy(&edited));
+        edited.accelerators.clear();
+        assert!(!routing.same_policy(&edited));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        routing.save(&file).unwrap();
+        assert_eq!(Routing::load(&file).unwrap(), routing);
+    }
+    #[test]
+    fn empty_filters_and_driver_do_not_trigger_unneeded_process_lookup() {
+        let mut routing = Routing {
+            mode: Mode::Blacklist,
+            ..Default::default()
+        };
+        assert!(!routing.has_policy());
+        assert!(!routing.needs_rules("global"));
+        routing.mode = Mode::Whitelist;
+        assert!(routing.has_policy());
+        let yaml = runtime_yaml(Config::default(), &Default::default(), &routing).unwrap();
+        assert!(yaml.contains("MATCH,DIRECT"));
+        assert!(!yaml.contains("find-process-mode: always"));
+        routing.mode = Mode::Games;
+        routing.games.push("game.exe".into());
+        routing.exit = Some(GameExit::Driver);
+        assert!(!routing.needs_rules("direct"));
+        assert!(routing.needs_rules("rule"));
+        routing.exit = Some(GameExit::Socks(9876));
+        assert!(routing.needs_rules("direct"));
+    }
+
     #[test]
     fn preserve_base_rules_and_respect_direct() {
         let mut base = Config {

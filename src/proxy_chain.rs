@@ -94,12 +94,18 @@ impl Chain {
         Ok(())
     }
 
-    pub fn effective(&self, base: &Config) -> Result<Option<Config>> {
-        if !self.enabled {
-            return Ok(None);
-        }
-        self.validate(base)?;
+    #[cfg(test)]
+    fn effective(&self, base: &Config) -> Result<Option<Config>> {
         let mut config = base.clone();
+        self.apply(&mut config)?;
+        Ok(self.enabled.then_some(config))
+    }
+
+    pub fn apply(&self, config: &mut Config) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.validate(config)?;
         // Remove unrelated automatic probes and selectors. A relay must never
         // resolve to a dynamic group or silently fall back to the old selection.
         config
@@ -127,7 +133,7 @@ impl Chain {
             format!("MATCH,{TARGET}"),
             "MATCH,REJECT".into(),
         ]);
-        Ok(Some(config))
+        Ok(())
     }
 }
 

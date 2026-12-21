@@ -1,6 +1,8 @@
 mod accelerator;
 mod live_reload;
+mod privacy;
 mod regions;
+mod transport;
 use crate::core::meow_core::{MeowCore, Status};
 use crate::normalize_core_config;
 use crate::profile_store::ProfileStore;
@@ -17,6 +19,7 @@ use axum::{
 use serde::Deserialize;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
+use transport::fetch_subscription;
 
 // Large local profiles can exceed Axum's 2 MiB default after JSON escaping.
 const PROFILE_BODY_LIMIT: usize = 32 * 1024 * 1024;
@@ -25,6 +28,7 @@ const EMBEDDED_TAURI_BRIDGE: &str = include_str!("../frontend/tauri-bridge.js");
 
 #[derive(Clone)]
 pub struct ApiServer {
+    privacy: Arc<privacy::Guard>,
     accelerator: Arc<accelerator::Guard>,
     regions: Arc<std::sync::Mutex<regions::Cache>>,
     tun: Arc<crate::tun_state::TunState>,
@@ -59,6 +63,7 @@ impl ApiServer {
             let _ = profiles.create("默认配置", initial_yaml);
         }
         Self {
+            privacy: Default::default(),
             accelerator: Arc::new(accelerator::Guard::load(&config_path)),
             regions: Default::default(),
             tun: Arc::new(crate::tun_state::TunState::load(&config_path)),
@@ -74,6 +79,8 @@ impl ApiServer {
 
     fn app_state(&self) -> AppState {
         AppState {
+            manager_port: self.port,
+            privacy: self.privacy.clone(),
             accelerator: self.accelerator.clone(),
             regions: self.regions.clone(),
             tun: Arc::clone(&self.tun),
@@ -86,7 +93,18 @@ impl ApiServer {
     }
 
     #[cfg(windows)]
-    pub async fn warm_saved_adapter(&self) {
+    pub async fn start_desktop(&self) {
+        // Startup belongs to the manager. Closing the UI during its first
+        // navigation must not cancel launch or leave a saved TUN unrestored.
+        let state = self.app_state();
+        let (_, result) = tokio::join!(self.warm_saved_adapter(), launch_core(&state, false));
+        if let Err((_, message)) = result {
+            eprintln!("Meow startup: {message}");
+        }
+    }
+
+    #[cfg(windows)]
+    async fn warm_saved_adapter(&self) {
         // Previously enabled desktop instances can overlap driver setup with WebView startup.
         if !elevated() || !self.tun.previously_used() || self.accelerator.snapshot().active {
             return;
@@ -251,6 +269,7 @@ impl ApiServer {
                 get(get_proxy_chain).put(update_proxy_chain),
             )
             .route("/api/running-apps", get(running_apps))
+            .route("/api/game-adapters", get(accelerator::adapters))
             .route("/api/state", get(get_state))
             .route("/api/ui/runtime", get(ui_runtime))
             .route("/api/ui/connections", get(ui_connections))
@@ -261,6 +280,7 @@ impl ApiServer {
             .route("/api/logs", get(get_logs))
             .route("/api/logs/clear", axum::routing::post(clear_logs))
             .route("/api/core/tun", get(tun_status).put(toggle_tun))
+            .route("/api/privacy", get(privacy::status).put(privacy::update))
             .route(
                 "/api/core/accelerator",
                 axum::routing::put(accelerator::update),
@@ -299,6 +319,8 @@ impl ApiServer {
 
 #[derive(Clone)]
 struct AppState {
+    manager_port: u16,
+    privacy: Arc<privacy::Guard>,
     accelerator: Arc<accelerator::Guard>,
     regions: Arc<std::sync::Mutex<regions::Cache>>,
     tun: Arc<crate::tun_state::TunState>,
@@ -322,6 +344,7 @@ async fn finish_config_writes(
                 path,
                 "/api/ui/settings"
                     | "/v1/config"
+                    | "/api/privacy"
                     | "/api/app-routing"
                     | "/api/core/reload"
                     | "/api/core/accelerator"
@@ -520,6 +543,12 @@ async fn launch_core(state: &AppState, restart: bool) -> Result<Json<serde_json:
         ));
     }
     let guard = Arc::clone(&state.config_change).lock_owned().await;
+    if !restart && state.privacy.active() && state.meow.lock().await.status() == Status::Running {
+        return Ok(Json(
+            serde_json::json!({"status":"running","core":"meow-rs","healthy":true,"reloaded":false}),
+        ));
+    }
+    state.privacy.check_idle()?;
     let cold = state.meow.lock().await.status() != Status::Running;
     let result = launch_core_locked(state, restart).await?;
     if cold {
@@ -572,7 +601,7 @@ async fn start_and_verify(state: &AppState, restart: bool) -> Result<(), ApiErro
         if restart {
             core.stop().await.map_err(internal_error)?;
         }
-        core.start(&config, &state.config_path)
+        core.start(&config, &state.config_path, None)
             .await
             .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
     }
@@ -599,16 +628,16 @@ async fn wait_for_controller(state: &AppState) -> Result<(), ApiError> {
 }
 
 async fn core_health(state: &AppState) -> (&'static str, bool, Option<String>) {
-    {
-        let mut core = state.meow.lock().await;
-        let status = core.status();
-        if status != Status::Running {
-            return (status_name(&status), false, core.error());
-        }
-    }
     let request = match controller_request(state, reqwest::Method::GET, "/version").await {
         Ok(request) => request,
-        Err((_, message)) => return ("error", false, Some(message)),
+        Err((_, message)) => {
+            let mut core = state.meow.lock().await;
+            let status = core.status();
+            if status != Status::Running {
+                return (status_name(&status), false, core.error());
+            }
+            return ("error", false, Some(message));
+        }
     };
     match request.timeout(Duration::from_millis(750)).send().await {
         Ok(response) if response.status().is_success() => {
@@ -634,6 +663,7 @@ async fn stop_core(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let _guard = state.config_change.lock().await;
+    state.privacy.check_idle()?;
     state.accelerator.remember_proxy(false);
     crate::system_proxy::disable().map_err(internal_error)?;
     let _ = suspend_tun(&state).await;
@@ -660,17 +690,34 @@ fn elevated() -> bool {
     false
 }
 
+// The controller also returns unrelated DNS, listener and routing settings.
+// Skip them during TUN polling and never treat an incomplete reply as "off".
+#[derive(Deserialize)]
+struct LiveTun {
+    enable: bool,
+    #[serde(rename = "inet4-address", default)]
+    address: Option<serde_json::Value>,
+}
+
+async fn live_tun(state: &AppState) -> Result<LiveTun, ApiError> {
+    #[derive(Deserialize)]
+    struct LiveConfig {
+        tun: LiveTun,
+    }
+    let bytes = controller_bytes(state, "/configs").await?;
+    serde_json::from_slice::<LiveConfig>(&bytes)
+        .map(|config| config.tun)
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "无法读取 TUN 状态".into()))
+}
+
 async fn tun_enabled(state: &AppState) -> Result<bool, ApiError> {
-    let config = core_json(State(state.clone()), "/configs").await?;
-    Ok(config
-        .pointer("/tun/enable")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false))
+    Ok(live_tun(state).await?.enable)
 }
 
 fn tun_response(state: &AppState, enabled: bool) -> Json<serde_json::Value> {
     let progress = state.tun.snapshot();
     Json(serde_json::json!({
+        "protected":state.privacy.active(),
         "enable":enabled,"admin":elevated(),"supported":cfg!(windows),
         "saved":progress.saved,"pending":progress.pending,"error":progress.error,
         "accelerator":state.accelerator.snapshot()
@@ -710,6 +757,7 @@ async fn toggle_tun(
     } else {
         state.config_change.clone().lock_owned().await
     };
+    state.privacy.check_idle()?;
     let target = toggle.enable;
     if target {
         accelerator::check_capture(&state).await?;
@@ -933,6 +981,9 @@ async fn ui_runtime(
     let mut result = serde_json::json!({
         "core": status, "healthy": healthy, "error": error, "admin": elevated(),
     });
+    if state.privacy.active() {
+        result["protected"] = true.into();
+    }
     if query.overview {
         let priority = state.accelerator.snapshot();
         if priority != accelerator::Snapshot::default() {
@@ -980,6 +1031,28 @@ async fn get_state(State(state): State<AppState>) -> Json<serde_json::Value> {
     )
 }
 
+// Only the manager needs the subscription URL, proxy credentials and custom
+// headers. Return the flags needed for rendering, including for legacy entries
+// that used their URL as the profile name.
+fn profile_summary(
+    mut profile: crate::profile_store::ProfileInfo,
+) -> crate::profile_store::ProfileInfo {
+    if let Ok(url) = url::Url::parse(profile.name.trim()) {
+        if matches!(url.scheme(), "http" | "https") {
+            profile.name = url.host_str().unwrap_or("订阅").to_owned();
+        }
+    }
+    profile.url = None;
+    if let Some(option) = profile.option.as_mut() {
+        let update = option
+            .get("allow_auto_update")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        *option = serde_json::json!({"allow_auto_update":update});
+    }
+    profile
+}
+
 async fn list_profiles(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
@@ -992,30 +1065,19 @@ async fn list_profiles(
         .into_iter()
         .enumerate()
         .map(|(index, profile)| {
+            let remote=profile.url.is_some();
+            let profile=profile_summary(profile);
             serde_json::json!({
                 "uid": profile.id,
                 "index": index.to_string(),
                 "name": profile.name,
                 "desc": "",
-                "type": if profile.url.is_some() { "remote" } else { "local" },
-                "url": profile.url,
+                "type": if remote { "remote" } else { "local" },
                 "file": profile.file,
                 "selected": [],
                 "usage": profile.usage,
                 "updated": profile.usage.as_ref().map(|s|s.checked),
-                "option": profile.option.clone().unwrap_or_else(|| serde_json::json!({
-                    "merge": null,
-                    "script": null,
-                    "rules": null,
-                    "proxies": null,
-                    "groups": null,
-                    "with_proxy": false,
-                    "self_proxy": false,
-                    "user_agent": null,
-                    "timeout_seconds": null,
-                    "danger_accept_invalid_certs": false,
-                    "allow_auto_update": true,
-                })),
+                "option": profile.option.unwrap_or_else(|| serde_json::json!({"allow_auto_update":true})),
                 "home": null,
             })
         })
@@ -1064,15 +1126,8 @@ async fn patch_profile(
     Json(payload): Json<ProfilePatch>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     if let Some(url) = payload.url.as_deref().map(str::trim) {
-        if !url.is_empty()
-            && reqwest::Url::parse(url)
-                .map(|parsed| !matches!(parsed.scheme(), "http" | "https"))
-                .unwrap_or(true)
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "订阅链接必须是有效的 HTTP 或 HTTPS URL".into(),
-            ));
+        if !url.is_empty() {
+            transport::source(url)?;
         }
     }
     let _guard = state.config_change.lock().await;
@@ -1275,134 +1330,6 @@ struct ImportProfile {
     option: Option<serde_json::Value>,
 }
 
-async fn fetch_subscription(
-    state: &AppState,
-    url: &str,
-    option: Option<&serde_json::Value>,
-) -> Result<reqwest::Response, (StatusCode, String)> {
-    if option
-        .and_then(|value| value.get("with_proxy"))
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
-        let timeout_seconds = option
-            .and_then(|value| value.get("timeout_seconds"))
-            .and_then(serde_json::Value::as_u64)
-            .filter(|seconds| *seconds > 0)
-            .unwrap_or(30);
-        let danger_accept_invalid_certs = option
-            .and_then(|value| value.get("danger_accept_invalid_certs"))
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-        let proxy_url = option
-            .and_then(|value| value.get("proxy_url"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("http://127.0.0.1:7890");
-        let proxy = reqwest::Proxy::all(proxy_url).map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("订阅代理地址无效：{error}"),
-            )
-        })?;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(timeout_seconds))
-            .danger_accept_invalid_certs(danger_accept_invalid_certs)
-            .proxy(proxy)
-            .build()
-            .map_err(internal_error)?;
-        let user_agent = option
-            .and_then(|value| value.get("user_agent"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("clash-verge/v2.6.1");
-        let response = subscription_request(&client, url, user_agent)
-            .await
-            .map_err(|error| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("代理订阅请求失败：{error}"),
-                )
-            })?;
-        return Ok(response);
-    }
-    let timeout_seconds = option
-        .and_then(|value| value.get("timeout_seconds"))
-        .and_then(serde_json::Value::as_u64)
-        .filter(|seconds| *seconds > 0)
-        .unwrap_or(30);
-    let danger_accept_invalid_certs = option
-        .and_then(|value| value.get("danger_accept_invalid_certs"))
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_seconds))
-        .danger_accept_invalid_certs(danger_accept_invalid_certs)
-        .build()
-        .map_err(internal_error)?;
-    let self_proxy_port = if option
-        .and_then(|value| value.get("self_proxy"))
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
-        let config = state.config.read().await;
-        Some(
-            config
-                .mixed_port
-                .filter(|p| *p > 0)
-                .or((config.port > 0).then_some(config.port))
-                .unwrap_or(7890),
-        )
-    } else {
-        None
-    };
-    let user_agent = option
-        .and_then(|value| value.get("user_agent"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("clash-verge/v2.6.1");
-    let direct = subscription_request(&client, url, user_agent).await;
-    match direct {
-        Ok(response) if response.status().is_success() || self_proxy_port.is_none() => Ok(response),
-        Err(error) if self_proxy_port.is_none() => {
-            Err((StatusCode::BAD_GATEWAY, format!("订阅请求失败：{error}")))
-        }
-        direct_result => {
-            let port = self_proxy_port.expect("self proxy port checked above");
-            let proxy =
-                reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(internal_error)?;
-            let proxy_client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(timeout_seconds))
-                .danger_accept_invalid_certs(danger_accept_invalid_certs)
-                .proxy(proxy)
-                .build()
-                .map_err(internal_error)?;
-            match subscription_request(&proxy_client, url, user_agent).await {
-                Ok(response) => Ok(response),
-                Err(proxy_error) => {
-                    let direct_message = direct_result
-                        .err()
-                        .map(|error| error.to_string())
-                        .unwrap_or_else(|| "订阅服务器返回非成功状态".into());
-                    Err((
-                        StatusCode::BAD_GATEWAY,
-                        format!("直连失败（{direct_message}），本地代理请求也失败：{proxy_error}"),
-                    ))
-                }
-            }
-        }
-    }
-}
-
-async fn subscription_request(
-    client: &reqwest::Client,
-    url: &str,
-    user_agent: &str,
-) -> reqwest::Result<reqwest::Response> {
-    let request = client
-        .get(url)
-        .header(reqwest::header::USER_AGENT, user_agent);
-    request.send().await.map_err(reqwest::Error::without_url)
-}
-
 async fn parse_subscription_response(
     response: reqwest::Response,
 ) -> Result<String, (StatusCode, String)> {
@@ -1413,12 +1340,7 @@ async fn parse_subscription_response(
             format!("订阅服务器返回 HTTP {status}，请检查订阅链接是否完整且可访问"),
         ));
     }
-    let bytes = response.bytes().await.map_err(|error| {
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("读取订阅响应失败：{}", error.without_url()),
-        )
-    })?;
+    let bytes = transport::read_body(response).await?;
     let text = String::from_utf8_lossy(&bytes)
         .trim_start_matches('\u{feff}')
         .to_owned();
@@ -1471,10 +1393,18 @@ async fn import_profile(
     State(state): State<AppState>,
     Json(payload): Json<ImportProfile>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let source_url = payload
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(url) = source_url {
+        transport::source(url)?;
+    }
     let mut usage = None;
     let text = if let Some(content) = payload.content.or(payload.file_data) {
         content
-    } else if let Some(url) = payload.url.as_deref() {
+    } else if let Some(url) = source_url {
         let response = fetch_subscription(&state, url, payload.option.as_ref()).await?;
         usage = Some(crate::subscription::Usage::from_headers(
             response.headers(),
@@ -1493,10 +1423,6 @@ async fn import_profile(
     };
     let (text, _) = parse_profile(text).await?;
     let name = payload.name.unwrap_or_else(|| "导入配置".into());
-    let source_url = payload
-        .url
-        .as_deref()
-        .filter(|url| url.starts_with("http://") || url.starts_with("https://"));
     let _guard = state.config_change.lock().await;
     let id = state
         .profiles
@@ -1508,8 +1434,9 @@ async fn import_profile(
             usage,
         )
         .map_err(internal_error)?;
+    let id = profile_summary(id);
     Ok(Json(
-        serde_json::json!({"status":"success","id":id,"name":name}),
+        serde_json::json!({"status":"success","id":id,"name":id.name}),
     ))
 }
 
@@ -1536,7 +1463,7 @@ async fn activate_profile(
     .await?;
     profile.active = true;
     Ok(Json(
-        serde_json::json!({"status":"success","active_profile":profile,"reloaded":was_running}),
+        serde_json::json!({"status":"success","active_profile":profile_summary(profile),"reloaded":was_running}),
     ))
 }
 
@@ -1682,6 +1609,7 @@ async fn apply_with_commit(
     source: ConfigSource,
     commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<bool, ApiError> {
+    state.privacy.check_idle()?;
     let local_port = |c: &crate::config::Config| c.mixed_port.filter(|p| *p > 0).unwrap_or(c.port);
     let port_changed = {
         let local = state.config.read().await;
@@ -1695,8 +1623,23 @@ async fn apply_with_commit(
         local_port(&local) != local_port(&config)
     };
     normalize_core_config(&mut config);
-    validate_chain_config(state, &config)?;
-    let yaml = serde_yaml::to_string(&config).map_err(internal_error)?;
+    let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+    if chain.enabled {
+        chain
+            .validate(&config)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+    let routing = crate::app_routing::Routing::load(&state.config_path).map_err(internal_error)?;
+    routing
+        .check_exit(&config)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    // Large rule sets can take multiple scheduler ticks to serialize.
+    let (config, yaml) = tokio::task::spawn_blocking(move || {
+        serde_yaml::to_string(&config).map(|yaml| (config, yaml))
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(internal_error)?;
     let proxy = port_changed
         && crate::system_proxy::status()
             .map_err(internal_error)?
@@ -1710,15 +1653,11 @@ async fn apply_with_commit(
             live_reload::compatible(&current, &config)
         };
         if compatible {
-            let chain =
-                crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
-            let routing =
-                crate::app_routing::Routing::load(&state.config_path).map_err(internal_error)?;
             // An application filter can turn GLOBAL into a rule overlay. A
             // plain mode PATCH would bypass it, so reload that document instead.
             if matches!(source, ConfigSource::Mode)
                 && !chain.enabled
-                && routing.active().is_none()
+                && !routing.has_policy()
                 && live_reload::local_controller(&config)
             {
                 live_reload::apply_mode(state, &config.mode, &yaml).await?;
@@ -1726,7 +1665,7 @@ async fn apply_with_commit(
                 return Ok(false);
             }
             if let Some(prepared) =
-                live_reload::Prepared::with_routing(state, &config, &chain, routing).await?
+                live_reload::Prepared::with_routing(state, config.clone(), &chain, routing).await?
             {
                 let previous_yaml = std::fs::read(&state.config_path).map_err(internal_error)?;
                 prepared
@@ -1835,8 +1774,8 @@ async fn get_clash_info(
     State(state): State<AppState>,
     Query(options): Query<InfoOptions>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let config = state.config.read().await;
     let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+    let config = state.config.read().await;
     let mut info = serde_json::json!({
         "chain": if chain.enabled { Some(chain.hops) } else { None },
         "mixed_port": config.mixed_port.filter(|p| *p > 0).unwrap_or(config.port),
@@ -2108,6 +2047,14 @@ async fn select_core_proxy(
     AxumPath(name): AxumPath<String>,
     Json(body): Json<SelectProxy>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    state.privacy.check_idle()?;
+    if body.name == crate::app_routing::GAME
+        && crate::app_routing::Routing::load(&state.config_path)
+            .map_err(internal_error)?
+            .dedicated_exit()
+    {
+        return Err((StatusCode::BAD_REQUEST, "游戏出口仅供游戏分流使用".into()));
+    }
     let encoded = encode_proxy_name(&name);
     let path = format!("/proxies/{encoded}");
     // Verge sends unfix on the second click of a pinned URLTest/Fallback node.
@@ -2136,11 +2083,15 @@ async fn core_proxy_delay(
     AxumPath(name): AxumPath<String>,
     Query(q): Query<DelayQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state.privacy.check_idle()?;
     let encoded = encode_proxy_name(&name);
     let timeout = q.timeout.unwrap_or(5000);
     let url = q
         .url
         .unwrap_or_else(|| "https://www.gstatic.com/generate_204".into());
+    let url = transport::source(&url)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "外部测速仅支持 HTTPS".to_owned()))?
+        .to_string();
     let mut request = controller_request(
         &state,
         reqwest::Method::GET,
@@ -2277,6 +2228,7 @@ async fn update_proxy_chain(
     // Finish rollback even if the WebView navigates away mid-restart.
     tokio::spawn(async move {
         let _guard = state.config_change.lock().await;
+        state.privacy.check_idle()?;
         let previous =
             crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
         let view = {
@@ -2294,7 +2246,7 @@ async fn update_proxy_chain(
             && state.meow.lock().await.status() == Status::Running;
         if reload {
             let config = state.config.read().await.clone();
-            if let Some(prepared) = live_reload::Prepared::new(&state, &config, &next).await? {
+            if let Some(prepared) = live_reload::Prepared::new(&state, config, &next).await? {
                 prepared
                     .apply(&state, &next, || {
                         next.save(&state.config_path).map_err(|e| e.to_string())
@@ -2323,16 +2275,6 @@ async fn update_proxy_chain(
     .map_err(internal_error)?
 }
 
-fn validate_chain_config(state: &AppState, config: &crate::config::Config) -> Result<(), ApiError> {
-    let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
-    if chain.enabled {
-        chain
-            .validate(config)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    }
-    Ok(())
-}
-
 async fn get_app_routing(
     State(state): State<AppState>,
 ) -> Result<Json<crate::app_routing::Routing>, ApiError> {
@@ -2355,26 +2297,46 @@ async fn update_app_routing(
     next.validate()
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let _guard = state.config_change.lock().await;
+    state.privacy.check_idle()?;
     let previous = crate::app_routing::Routing::load(&state.config_path).map_err(internal_error)?;
     if previous == next {
         return Ok(Json(next));
     }
-    let reload = (next.mode != previous.mode || next.active() != previous.active())
-        && (!state
-            .config
-            .read()
-            .await
-            .mode
-            .eq_ignore_ascii_case("direct")
-            || crate::proxy_chain::Chain::load(&state.config_path)
-                .map_err(internal_error)?
-                .enabled)
+    if next.mode == crate::app_routing::Mode::Games {
+        if state.accelerator.snapshot().mode != accelerator::Mode::Off {
+            return Err((StatusCode::CONFLICT, "请先在概览关闭加速器优先".into()));
+        }
+        next.check_exit(&*state.config.read().await)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        if let Some(crate::app_routing::GameExit::Adapter(name)) = &next.exit {
+            if !accelerator::adapters(State(state.clone()))
+                .await?
+                .0
+                .contains(name)
+            {
+                return Err((StatusCode::BAD_REQUEST, "请选择有效的加速器网卡".into()));
+            }
+        }
+    }
+    let changed = !next.same_policy(&previous)
+        && (next.has_policy() || previous.has_policy())
         && state.meow.lock().await.status() == Status::Running;
+    let chain = if changed {
+        Some(crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?)
+    } else {
+        None
+    };
+    let reload = if let Some(chain) = &chain {
+        let config = state.config.read().await;
+        chain.enabled || previous.needs_rules(&config.mode) || next.needs_rules(&config.mode)
+    } else {
+        false
+    };
     if reload {
         let config = state.config.read().await.clone();
-        let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+        let chain = chain.expect("reload has a chain snapshot");
         if let Some(prepared) =
-            live_reload::Prepared::with_routing(&state, &config, &chain, next.clone()).await?
+            live_reload::Prepared::with_routing(&state, config, &chain, next.clone()).await?
         {
             prepared
                 .apply(&state, &chain, || {

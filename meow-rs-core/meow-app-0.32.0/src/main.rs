@@ -317,25 +317,105 @@ where
 
 // The desktop negotiates a lightweight view on the existing status route.
 // Only a successful response from Meow's authenticated router can carry data.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DesktopSnapshot {
-    upload_total: meow_common::atomic::Int,
-    download_total: meow_common::atomic::Int,
-    connection_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    revision: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    connections: Option<Vec<meow_tunnel::statistics::ConnectionInfo>>,
+struct DesktopSnapshot<'a> {
+    stats: &'a meow_tunnel::statistics::Statistics,
+    list: bool,
+    cursor: Option<&'a str>,
 }
 
-fn connection_revision(ids: impl Iterator<Item = impl std::hash::Hash>) -> String {
-    use std::hash::{DefaultHasher, Hasher};
-    let mut hasher = DefaultHasher::new();
-    for id in ids {
-        id.hash(&mut hasher);
+// Serialize only fields consumed by the desktop. Keep the public /connections
+// response intact. Never retain a shard guard between rows or across an await.
+#[derive(serde::Serialize)]
+struct DesktopRow<'a, Id> {
+    id: Id,
+    metadata: DesktopMetadata<'a>,
+    chains: &'a [Arc<str>],
+    rule: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct DesktopMetadata<'a> {
+    host: &'a str,
+    #[serde(rename = "destinationIP")]
+    destination_ip: Option<std::net::IpAddr>,
+    #[serde(rename = "destinationPort")]
+    destination_port: u16,
+    network: &'a meow_common::Network,
+    process: &'a str,
+}
+
+struct DesktopRows<'a> {
+    stats: &'a meow_tunnel::statistics::Statistics,
+    result: std::cell::Cell<(usize, u64)>,
+}
+
+impl serde::Serialize for DesktopRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut rows = serializer.serialize_seq(None)?;
+        let mut hasher = DefaultHasher::new();
+        let mut count = 0;
+        for entry in self.stats.connections.iter() {
+            let row = entry.value();
+            let meta = &row.metadata;
+            row.id.hash(&mut hasher);
+            count += 1;
+            rows.serialize_element(&DesktopRow {
+                id: row.id,
+                metadata: DesktopMetadata {
+                    host: &meta.host,
+                    destination_ip: meta.dst_ip,
+                    destination_port: meta.dst_port,
+                    network: &meta.network,
+                    process: &meta.process,
+                },
+                chains: &row.chains,
+                rule: &row.rule,
+            })?;
+        }
+        self.result.set((count, hasher.finish()));
+        rows.end()
     }
-    format!("{:016x}", hasher.finish())
+}
+
+impl serde::Serialize for DesktopSnapshot<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let (up, down) = self.stats.snapshot();
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("uploadTotal", &up)?;
+        map.serialize_entry("downloadTotal", &down)?;
+        if self.list {
+            let unchanged = self.cursor.and_then(|cursor| {
+                let mut hasher = DefaultHasher::new();
+                let mut count = 0;
+                for entry in self.stats.connections.iter() {
+                    entry.key().hash(&mut hasher);
+                    count += 1;
+                }
+                let rev = hasher.finish();
+                (format!("{rev:016x}") == cursor).then_some((count, rev))
+            });
+            let (count, rev) = if let Some(stable) = unchanged {
+                stable
+            } else {
+                let rows = DesktopRows {
+                    stats: self.stats,
+                    result: Default::default(),
+                };
+                map.serialize_entry("connections", &rows)?;
+                // The revision must cover exactly the IDs sent, even during churn.
+                rows.result.get()
+            };
+            map.serialize_entry("revision", &format_args!("{rev:016x}"))?;
+            map.serialize_entry("connectionCount", &count)?;
+        } else {
+            map.serialize_entry("connectionCount", &self.stats.active_connection_count())?;
+        }
+        map.end()
+    }
 }
 
 fn desktop_router(server: &ApiServer, tunnel: &Tunnel) -> axum::Router {
@@ -366,31 +446,11 @@ fn desktop_router(server: &ApiServer, tunnel: &Tunnel) -> axum::Router {
                 if response.status() != StatusCode::OK {
                     return response;
                 }
-                let (upload_total, download_total) = stats.snapshot();
-                let mut snapshot = DesktopSnapshot {
-                    upload_total,
-                    download_total,
-                    connection_count: stats.active_connection_count(),
-                    revision: None,
-                    connections: None,
+                let snapshot = DesktopSnapshot {
+                    stats: &stats,
+                    list,
+                    cursor: cursor.as_ref().and_then(|value| value.to_str().ok()),
                 };
-                if list {
-                    // Rows are immutable for a connection ID except for counters,
-                    // which the connections page does not display.
-                    snapshot.revision = cursor.and_then(|previous| {
-                        let current =
-                            connection_revision(stats.connections.iter().map(|entry| *entry.key()));
-                        (previous == current.as_str()).then_some(current)
-                    });
-                    if snapshot.revision.is_none() {
-                        let rows = stats.active_connections();
-                        // Use exactly the IDs sent, even if the table changed mid-request.
-                        snapshot.connection_count = rows.len();
-                        snapshot.revision =
-                            Some(connection_revision(rows.iter().map(|row| row.id)));
-                        snapshot.connections = Some(rows);
-                    }
-                }
                 let json = axum::Json(snapshot).into_response();
                 if !json.status().is_success() {
                     return json;

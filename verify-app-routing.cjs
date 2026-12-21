@@ -32,6 +32,44 @@ const route=(mode,whitelist=['CURL.exe'],blacklist=['curl.exe'])=>api('/api/app-
   let data='';r.on('data',d=>data+=d);r.on('end',()=>yes(data));
  }).on('error',no));
  async function expect(label,a,b){const actual=[await curl(),await node()];console.log(label,actual.join(' / '));assert.deepEqual(actual,[a,b])}
+ async function benchmarkDriver(){
+  // Exercise DIRECT over the local mixed listener, with real process lookup.
+  // No TUN routes or remote traffic. Keep the UDP source stable for steady RTT.
+  const dgram=require('node:dgram'),sink=dgram.createSocket('udp4'),client=dgram.createSocket('udp4');
+  const tcp=net.connect(mixed,'127.0.0.1');
+  const report=times=>{
+   times.sort((a,b)=>a-b);
+   const p=f=>+times[Math.floor((times.length-1)*f)].toFixed(3);
+   return {samples:times.length,median:p(.5),p95:p(.95),p99:p(.99)};
+  };
+  try{
+   const read=async size=>{
+    const parts=[];let n=0;
+    while(n<size){const [b]=await once(tcp,'data',{signal:AbortSignal.timeout(3000)});n+=b.length;parts.push(b)}
+    return Buffer.concat(parts);
+   };
+   await once(tcp,'connect');sink.bind(0,'127.0.0.1');await once(sink,'listening');
+   sink.on('message',(data,r)=>sink.send(data,r.port,r.address));
+   const port=sink.address().port;
+   tcp.write(Buffer.from([5,1,0]));assert.deepEqual([...await read(2)],[5,0]);
+   tcp.write(Buffer.from([5,3,0,1,0,0,0,0,0,0]));const reply=await read(10);
+   assert.equal(reply[1],0);assert.equal(reply[3],1);
+   const packet=Buffer.concat([Buffer.from([0,0,0,1,127,0,0,1,port>>8,port&255]),Buffer.alloc(160)]);
+   const steady=[],connect=[];
+   for(let i=0;i<1100;i++){
+    packet.writeUInt32BE(i,10);
+    const read=once(client,'message',{signal:AbortSignal.timeout(2000)});
+    const start=performance.now();client.send(packet,reply.readUInt16BE(8),'127.0.0.1');
+    const [msg]=await read;const ms=performance.now()-start;assert.deepEqual(msg,packet);
+    if(i>=100)steady.push(ms);
+   }
+   for(let i=0;i<120;i++){
+    const start=performance.now();assert.equal(await node(),'DIRECT');
+    if(i>=20)connect.push(performance.now()-start);
+   }
+   console.log(JSON.stringify({driverTcp:report(connect),driverUdp:report(steady)}));
+  }finally{tcp.destroy();client.close();sink.close()}
+ }
  let owned=false;
  try {
   for(let i=0;i<50;i++){
@@ -46,6 +84,22 @@ const route=(mode,whitelist=['CURL.exe'],blacklist=['curl.exe'])=>api('/api/app-
   await priority('always');
   await expect('explicit local port while yielding','PROXY','PROXY');
   await priority('off');
+  const driver={mode:'games',games:['curl.exe'],accelerators:[],exit:'driver',whitelist:[],blacklist:[]};
+  const applyDriver=overrides=>api('/api/app-routing','PUT',{...driver,...overrides});
+  await applyDriver();await expect('no adapter','DIRECT','PROXY');
+  await applyDriver({accelerators:['node.exe']});await expect('accelerator helper','DIRECT','DIRECT');
+  await applyDriver({games:['node.exe']});await expect('no adapter swap','PROXY','DIRECT');
+  if(process.argv.includes('--bench'))await benchmarkDriver();
+  await api('/api/core/reload','POST');await expect('no adapter restart','PROXY','DIRECT');
+  assert.equal((await api('/api/app-routing')).exit,'driver');
+  await api('/api/ui/settings','PATCH',{mode:'global'});
+  await api('/api/core/groups/GLOBAL/select','PUT',{name:'LocalTest'});
+  await expect('no adapter global','PROXY','DIRECT');
+  await api('/api/ui/settings','PATCH',{mode:'direct'});
+  await expect('direct with driver','DIRECT','DIRECT');
+  await applyDriver();await expect('edit driver in direct mode','DIRECT','DIRECT');
+  await api('/api/ui/settings','PATCH',{mode:'rule'});
+  await expect('restore driver after direct','DIRECT','PROXY');
   await route('whitelist');await expect('whitelist','PROXY','DIRECT');
   await route('blacklist');await expect('blacklist','DIRECT','PROXY');
   assert.equal(fs.readFileSync(file,'utf8'),base);

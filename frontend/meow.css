@@ -191,3 +191,37 @@ aside{min-height:0;overflow-y:auto}
 #acceleratorCard.yielding .tile{color:#996024;background:#faebce}
 #acceleratorMode{flex:none;max-width:42%;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:#fff}
 @media(max-width:550px){#acceleratorCard{align-items:stretch;flex-direction:column}#acceleratorMode{max-width:100%}}
+
+.appModes{grid-template-columns:repeat(4,minmax(0,1fr))}
+.gamePanel{margin-bottom:16px}
+.gamePanel .tools,#acceleratorCard>.tools:last-child{flex-wrap:wrap}
+.gamePanel select{max-width:245px}
+.gamePanel small{margin-top:8px;line-height:1.6}
+#gamePort{width:100px;margin-left:6px}
+@media(max-width:1050px){.appModes{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.gameTabs{margin-top:14px}
+
+.privacy{margin-bottom:16px}.privacy .tile{color:var(--accent)}.privacy .flat{flex:none}
+.securityPage{grid-template-columns:minmax(0,1fr);gap:16px}
+.securityHero{background:linear-gradient(112deg,#edf7f6,#f9fbfa);border-color:#d7e9e5;padding:21px 23px}
+.securityHero .tile{width:46px;height:46px;flex:none;background:white;color:var(--accent);border-radius:14px}
+.securityHero .tile .ico{width:25px;height:25px}.securityHero small{margin-top:3px}
+.securityHero.enabled{background:linear-gradient(112deg,#d8f2ea,#eef9f6);border-color:#bde5d9}
+.securityHero.enabled small{color:var(--accent)}.securityHero.enabled .tile{background:var(--accent);color:white}
+.securityHero.blocked{background:#fff6e7;border-color:#f2dcba}.securityHero.blocked :is(.tile,small){color:#995817}
+.securityHero p,.securityHint{font-size:13px;line-height:1.6;color:#456863}
+.securityHero p{margin-top:14px}.securityHint{padding:0 5px;color:var(--sub)}
+.securityPage .line{flex-wrap:wrap;gap:10px 20px}.securityPage .line>div{flex:1 1 260px}
+.securityPage .secureValue{overflow-wrap:anywhere;max-width:100%;font-variant-numeric:tabular-nums}
+.securityPage select{width:min(340px,46%);max-width:100%;text-overflow:ellipsis}
+.securityPage .denyEditor{display:grid;grid-template-columns:minmax(0,1fr)}
+.securityPage textarea{min-height:86px;line-height:1.55;width:100%;resize:vertical}
+.privacyForm{max-height:55vh;overflow:auto;overflow-wrap:anywhere;padding-right:6px}
+.privacyForm .ack{display:flex;align-items:flex-start;font-size:13px;line-height:1.55}
+.privacyForm .ack input{width:17px;height:17px;flex:none;accent-color:#129b86}
+@media(max-width:820px){
+ html[lang] aside :is(nav button,#settings){font-size:0;padding-inline:0;gap:0;justify-content:center;width:100%}
+ .securityPage select{width:100%}.securityPage .line{padding:15px 16px}.securityHero{padding:17px}
+}
+@media(max-height:660px){nav button{padding-block:8px}.brand{margin-bottom:14px}}
+.subscriptionProxy{display:flex;align-items:center;gap:9px}.subscriptionProxy input{width:17px;height:17px;accent-color:var(--accent);margin:0}

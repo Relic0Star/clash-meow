@@ -85,6 +85,14 @@ impl OwnedAdapter {
 #[derive(Default)]
 pub struct Reservation(Mutex<Option<OwnedAdapter>>);
 impl Reservation {
+    // Only grant an exception for the adapter we created and still own.
+    pub fn owned_index(&self, name: &str) -> Option<u32> {
+        let slot = self.0.lock().ok()?;
+        let adapter = slot.as_ref()?;
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        (adapter.name == name && index(&wide) == Some(adapter.index)).then_some(adapter.index)
+    }
+
     pub async fn ensure(self: &Arc<Self>, name: String, path: std::path::PathBuf) -> Option<u32> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || {

@@ -108,7 +108,7 @@ async function freePort(){
   ]}}));
   for(const [code,title] of [['en','Overview'],['ja','概要'],['zh-TW','概覽'],['zh-CN','概览']]){
    if(code!=='en')await lang(code);
-   for(const a of ['home','nodes','profiles','apps','connections','rules','logs','settings']){
+   for(const a of ['home','nodes','profiles','apps','security','connections','rules','logs','settings']){
     await go(a);if(a==='home'){assert.equal(await p.innerText('#heading'),title);await screenshot(code+'-home')}
     assert.equal(await p.locator('main').evaluate(e=>e.scrollWidth<=e.clientWidth+1),true,code+' layout '+a);
     if(code==='en'){

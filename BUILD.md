@@ -16,7 +16,7 @@
 .\package.bat
 ```
 
-第一步使用锁定版本的 Cargo 依赖编译 Meow，并将 `meow.exe` 放到 `release-windows/`。应用入口通过 Cargo 的本地依赖覆盖加载项目内的 `meow-proxy`。首次构建缺少驱动时，脚本会从 Wintun 官网获取 0.14.1 并校验压缩包和 x64 DLL。
+第一步使用锁定版本的 Cargo 依赖编译 Meow，并将 `meow.exe` 放到 `release-windows/`。应用入口通过 Cargo 的本地依赖覆盖加载项目内的 `meow-proxy`、`meow-common` 和 `meow-listener`。首次构建缺少驱动时，脚本会从 Wintun 官网获取 0.14.1 并校验压缩包和 x64 DLL。
 
 第二步编译桌面管理器并生成 `clash-meow-windows-x64/` 和同名 ZIP。前端文件直接随管理器和发布包提供，无需额外的前端编译步骤。
 
@@ -40,12 +40,14 @@ node verify-app-routing.cjs
 
 ## 性能回归
 
+在有 Explorer 的 Windows 桌面上使用 PowerShell 7.4 或更高版本运行 `.\verify-webview.ps1 -Directory <解压目录>`。脚本在临时目录使用独立的管理端口、WebView2 数据目录和回环连接，检查最小化、快速重开、多次关窗后进程释放、同一条 CONNECT 连接持续收发及托盘退出。测试不启用系统代理或 TUN。
+
 默认编译 WebView2 桌面界面。旧版 egui 源码保留在 `legacy-desktop` 可选功能中，可通过 `cargo check --locked --features legacy-desktop` 检查。
 
 在已安装 Playwright 和 Edge 的 Windows 环境中，运行下面的命令。使用 `--large` 将并发回环连接数从 48 增至 240。
 
 ```powershell
-node verify-performance.cjs clash-meow-windows-x64 --check --snapshot --large --resources
+node verify-performance.cjs clash-meow-windows-x64 --check --snapshot --large --resources --compact --retained
 node verify-ui-load.cjs clash-meow-windows-x64
 ```
 
@@ -54,6 +56,7 @@ node verify-ui-load.cjs clash-meow-windows-x64
 - 每个页面连续采样 15 轮轮询。输出包含每轮请求数、管理器到 WebView 的平均响应正文大小和轮询耗时中位数。实际使用时的刷新周期仍为 2.5 秒。
 - 批量测速使用固定响应，仅测量界面更新开销。真实网络延迟和代理吞吐量不在该测试范围内。
 - `--resources` 记录连续 200 轮首页轮询期间管理器及其 Meow 子进程的 CPU 时间（加 `--long` 可提高至 1,000 轮），分开列出并计算总和。线程数、专用内存和工作集只统计管理器。浏览器进程不在采样范围内。
+- `--compact` 配合 `--snapshot`，将桌面连接快照逐行与公开接口核对，并限制测试样本的传输大小。`--retained` 检查流量变化时图表和连接按钮是否保留。
 - `--snapshot` 验证连接列表稳定时只传输计数、流量变化时仍更新总量，以及连接总数不变时能识别不同连接。运行 `node verify-proxy-view.cjs clash-meow-windows-x64 --snapshot` 可检验鉴权、普通版本请求及重启后连接池隔离。
 - `--check` 额外验证节点列表不会整表重建、隐藏页面暂停轮询、日志清空后的同步、设置更新和订阅保留。
 
@@ -73,6 +76,8 @@ node verify-ui-load.cjs clash-meow-windows-x64
 
 从 Meow `0.32.0-clash.2` 起，管理器会在原有控制器上按需请求简要统计。内核使用已通过鉴权的 `GET /version` 响应，并通过请求头 `x-meow-snapshot` 选择 `summary` 或 `connections`。未指定该请求头时，版本和连接接口保持原有行为。
 
+从 `0.32.0-clash.5` 起，桌面连接列表只序列化连接 ID、主机、目的地址与端口、协议、进程、链路和规则。生成列表时同步计算对应的版本和条数，避免复制完整的连接表。第三方客户端仍可从 `/connections` 读取完整信息。
+
 首页只读取累计上传、下载和活动连接数。连接页以连接 ID 序列判断是否需要重传列表，流量变化仍会返回最新总量。内核不支持简要统计时，管理器回退到 `/connections`。本地控制连接池与单次内核进程绑定，停止和重启时一同丢弃。
 
 ## Vision 预连接
@@ -86,6 +91,20 @@ node verify-ui-load.cjs clash-meow-windows-x64
 启动时只向临时运行配置写入选中节点和 Meow 原生 `relay` 组。启用严格解析并核对控制器返回的成员顺序。应用分流的直连规则优先，之后拒绝 UDP，TCP 交给固定链路，末尾追加拒绝规则。停止内核后自动删除临时文件。
 
 在 Windows 执行 `node verify-chain.cjs <解压目录> --ui` 可用本地 HTTP CONNECT 转发器、UDP 接收端及 Edge 验证链路顺序、故障、回滚、分流、重启和界面。去掉 `--ui` 可仅运行网络与 API 测试。脚本使用临时配置和独立回环端口，不启用系统代理或 TUN。
+
+## Windows 游戏分流与延迟测试
+
+从内核 `0.32.0-clash.4` 起，Windows 的 `system` / `mixed` 模式将普通 UDP 报文直接交给原有 UDP 路由、DNS 和会话处理逻辑。TCP、UDP 分片和带扩展头的 IPv6 仍由 lwIP 处理。从 `0.32.0-clash.5` 起，关闭嗅探的非 DNS TCP 连接只读取已经到达的数据，未收到首段时立即开始连接。内核仍会为失去域名映射的 Fake-IP 执行域名恢复。设置中选择 `gvisor` 时 Meow 使用原来的 lwIP 路径。
+
+在 Windows 上，支持原生数据报轮询的连接由同一任务收发包，写入繁忙时仍然处理回包、空闲超时和控制器关闭。基于字节流封装的 UDP 保留独立接收任务，避免取消读取时丢失半帧。
+
+从 `0.32.0-clash.5` 起，Windows 原生 UDP 会话可使用线程内复用的缓冲区组帧，将回包直接写入 Wintun。遇到拥堵时，该会话后续回包也走原有有界队列，以保持顺序。关闭网卡时先收回写入权限。传输期间只更新空闲截止时间，计时器触发后再检查最新截止时间。
+
+Windows 每个工作线程复用连接表缓冲区，每次新流仍从系统读取最新进程归属。无网卡兼容使用一个进程规则匹配游戏及加速器名单。配置仅修改非活动名单时，管理器不会重载内核。
+
+- `node verify-app-routing.cjs <解压目录> --bench` 通过本地混合端口验证无网卡兼容，记录本机短 TCP 连接和持续 UDP 往返耗时。
+- 管理员运行 `node verify-games.cjs <解压目录> --ui` 验证游戏分流、UDP、切换订阅和界面。使用 `--bench` 替换 `--ui` 可测量本机模拟 SOCKS5 出口下 TUN 的服务器先发消息、UDP 首包、持续收发及突发往返耗时。追加 `--paced` 可在各次连续请求之间等待 8 毫秒，追加 `--long` 可将连续采样扩展至 10,000 次。脚本单独统计超过 250 毫秒的回包和突发丢包。用 `--playback` 替换 `--bench` 可按每秒 125 个包的目标速率独立发出 1,500 个数据报并统计往返时间，不等待上一包的回复。使用 `--playback --long` 可按相同节奏发送 10,200 个包，检查丢失和超时。无间隔压力测试保留 250 毫秒阈值，`steadyLost` 统计超时次数，`late` 统计后续收到的超时包，`unreturned` 表示测试结束时仍未收到的包。
+- TUN 测试独占临时虚拟网卡、`192.0.2.0/29` 和有效期两分钟的测试主机路由 `192.0.2.55/32`，退出时清理。请串行运行。不会启用默认路由、系统代理或 DNS 劫持。结果只反映本机转发成本。
 
 ## 加速器优先
 
@@ -108,3 +127,9 @@ node verify-ui-load.cjs clash-meow-windows-x64
 旗帜图集、区域代码、识别脚本和 MIT 许可文本从 frontend/ 嵌入管理器，打包和应用内更新沿用原文件列表。普通构建无需重新生成图集。要重新生成，可安装 sharp 0.35.6 和 flag-icons 7.5.0 后执行 `node build-flags.cjs`，或把解包后的 flag-icons 目录作为首个参数。来源见 [flag-icons](https://github.com/lipis/flag-icons)。
 
 在 Windows 运行 `node verify-flags.cjs <解压目录>`，使用本机回环端口、临时配置和 Edge 验证旗帜、地区搜索、保留节点原名和链路顺序。可用 MEOW_TEST_MMDB 指定已有 Country.mmdb 进行附加离线测试，可用 MEOW_TEST_SCREENSHOTS 指定截图目录。
+
+## 网络保护回归
+
+运行 `node verify-config.cjs <解压目录> --tls` 可使用 Git for Windows 附带的 OpenSSL（或 OPENSSL 环境变量指定的路径）生成一次性自签证书，检查证书拒绝、订阅重定向与大小限制、代理请求和界面数据脱敏。证书仅存于临时测试目录，不安装到系统。
+
+运行 `cargo test --locked --target x86_64-pc-windows-msvc api::privacy -- --include-ignored`，需管理员权限及已生成的 `release-windows/meow.exe`。专项测试仅在 Windows 过滤平台事务中添加两组过滤器然后回滚，不提交规则。Meow 使用 `-t` 离线验证隔离配置。运行 `node verify-privacy.cjs <解压目录>` 测试节点筛选、DNS 上游检查、同源和确认校验，以及 Edge 中模拟的启动、故障和解除流程。整机断网和实际 DNS 出站验证需在具备本地恢复手段的隔离 Windows 环境完成。
