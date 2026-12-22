@@ -1,4 +1,5 @@
 // node verify-preconnect.cjs <new release directory> [baseline directory]
+// --burst compares back-to-back dials with a preconnect-capable baseline.
 // Real TLS on loopback. Delay the first TLS flight by 60 ms, then every
 // HTTP response by 20 ms. Never contact a subscription or public server.
 'use strict';
@@ -16,6 +17,7 @@ async function free() {
   return port;
 }
 const median = times => Math.round([...times].sort((a,b)=>a-b)[Math.floor(times.length/2)]);
+const burst=process.argv.includes('--burst');
 async function request(port) {
   const start = performance.now(), s = net.connect(port, local);
   s.setTimeout(3500, () => s.destroy(Error('request timeout')));
@@ -41,7 +43,7 @@ async function request(port) {
 
 async function run(dir, type, enabled, expectSpare, credentials, cwd) {
   const clients = new Set(), used = new Set(), peers = new Set();
-  let count = 0, requests = 0, child, fixtureError, logs = '';
+  let count = 0, requests = 0, child, fixtureError, logs = '', holdNext=false, held;
   function track(s) {
     clients.add(s);
     s.on('error', () => s.destroy());
@@ -79,6 +81,7 @@ async function run(dir, type, enabled, expectSpare, credentials, cwd) {
   const gate = net.createServer(s => {
     track(s);
     count++;
+    if(holdNext){holdNext=false;held=s;return}
     setTimeout(() => {
       if (s.destroyed) return;
       const target = track(net.connect(inner,local));
@@ -119,6 +122,37 @@ async function run(dir, type, enabled, expectSpare, credentials, cwd) {
     assert.ok(delay.ok && measurement.delay>0,JSON.stringify(measurement));
     assert.equal(requests,2,'both unified-delay HEADs reached fixture');
     assert.equal(count,before+1,'probe must open an independent socket');
+    if (burst) {
+      const samples=[];
+      for(let round=0;round<3;round++){
+        const initial=count, sent=requests, sessions=used.size;
+        const start=performance.now();
+        for(let i=0;i<12;i++) await request(mixed);
+        const elapsed=Math.round(performance.now()-start);
+        await sleep(150);
+        assert.equal(requests-sent,12,'each request reached the server exactly once');
+        assert.equal(used.size-sessions,12,'each authenticated dial used a unique connection');
+        assert.equal([...peers].filter(s=>!used.has(s)).length,1,'only one spare after a burst');
+        samples.push({elapsed,dials:count-initial});
+      }
+      const stats={elapsed:median(samples.map(s=>s.elapsed)),dials:median(samples.map(s=>s.dials))};
+      console.log(type,path.resolve(dir),{samples,median:stats});
+      // Hold the next refill before TLS. The foreground must still be able
+      // to establish a new connection and deliver exactly one request.
+      holdNext=true;
+      const sent=requests;
+      await request(mixed);
+      assert(held&&!held.destroyed);
+      const fallback=await request(mixed);
+      assert(fallback<1500,'request waited for the stalled background handshake');
+      assert.equal(requests,sent+2);
+      held.destroy();
+      await sleep(100);
+      await request(mixed);
+      assert.equal(requests,sent+3,'replacement survived the failed background handshake');
+      console.log('PASS stalled spare, independent fallback and recovery',Math.round(fallback),'ms');
+      return stats;
+    }
     const times = [];
     for (let i=0;i<9;i++) {
       times.push(await request(mixed));
@@ -139,6 +173,12 @@ async function run(dir, type, enabled, expectSpare, credentials, cwd) {
       assert.equal(requests,18,'parallel requests are neither lost nor duplicated');
       assert.equal(used.size,17,'parallel requests use distinct authenticated sessions');
       assert.equal([...peers].filter(s=>!used.has(s)).length,1,'concurrent refill coalesced');
+      const lastDial=count;
+      await sleep(4350);
+      assert.equal([...peers].filter(s=>!used.has(s)).length,0,'idle spare closed after four seconds');
+      assert.equal(count,lastDial,'no periodic background dials while idle');
+      await request(mixed);
+      assert.equal(requests,19,'fresh dial after idle expiry');
     }
     console.log(type,enabled?'on':'off',
       {afterPick:Math.round(times[0]),medianMs:median(times),coldMs:Math.round(cold),probeMs:measurement.delay});
@@ -157,9 +197,18 @@ async function run(dir, type, enabled, expectSpare, credentials, cwd) {
     execFileSync(fs.existsSync(git)?git:'openssl',['req','-x509','-newkey','rsa:2048','-nodes',
       '-subj','/CN=localhost','-days','1','-keyout','key.pem','-out','cert.pem'],{cwd,windowsHide:true,stdio:'pipe'});
     const credentials = {key:fs.readFileSync(path.join(cwd,'key.pem')),cert:fs.readFileSync(path.join(cwd,'cert.pem'))};
-    const [current='clash-meow-windows-x64',baseline] = process.argv.slice(2);
+    const [current='clash-meow-windows-x64',baseline] = process.argv.slice(2).filter(x=>x!=='--burst');
     for (const type of ['vless','trojan']) {
       const test = (dir,on,warm) => run(dir,type,on,warm,credentials,cwd);
+      if(burst){
+        const before=baseline&&await test(baseline,true,true);
+        const after=await test(current,true,true);
+        if(before){
+          assert(after.dials<before.dials,'redundant dials were not reduced');
+          assert(after.elapsed<before.elapsed*0.85,'no reduction in burst time');
+        }
+        continue;
+      }
       if (baseline) { console.log('baseline',path.resolve(baseline)); await test(baseline,true,false); }
       console.log('current',path.resolve(current));
       const off = await test(current,false,false);

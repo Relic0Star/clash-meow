@@ -521,20 +521,24 @@ impl ProxyAdapter for VlessAdapter {
         let eligible = self.may_preconnect(metadata);
         #[cfg(feature = "vless-vision")]
         let ((mut stream, phases), preconnected) = if eligible {
-            // Poll the spare first to avoid opening a redundant socket on a hit.
-            // Both futures stop before the VLESS header or any user data.
-            tokio::select! {
-                biased;
-                Some(stream) = self.spare.claim() => ((stream, DialPhases::default()), true),
-                fresh = self.dial_stream(false) => (fresh?, false),
-            }
+            let dial = self
+                .spare
+                .connect_tls(&self.server, self.port, &self.transport, &self.dialer)
+                .await?;
+            let phases = DialPhases {
+                tcp_ms: dial.tcp_ms,
+                transport_ms: dial.transport_ms,
+                reused: false,
+            };
+            ((dial.stream, phases), dial.preconnected)
         } else {
             (self.dial_stream(internal).await?, false)
         };
         #[cfg(not(feature = "vless-vision"))]
         let ((stream, phases), preconnected) = (self.dial_stream(internal).await?, false);
         #[cfg(feature = "vless-vision")]
-        let refill = eligible && meow_transport::supports_raw_passthrough(&mut *stream);
+        let refill =
+            eligible && !preconnected && meow_transport::supports_raw_passthrough(&mut *stream);
         let t1 = Instant::now();
         let conn = self.handshake_tcp(stream, metadata).await?;
         #[cfg(feature = "vless-vision")]

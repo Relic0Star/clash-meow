@@ -82,6 +82,10 @@ Windows x64 桌面代理客户端，基于 Meow 内核、Rust 和 WebView2。**�
 
 运行目录的 `config.yaml` 和 `data/` 可能包含订阅地址、节点凭据和个人偏好。它们不随源码分发。请使用打包脚本生成的 ZIP 分享程序，避免直接压缩已使用过的运行目录。
 
+## 贡献者
+
+感谢 [@Lhatage](https://github.com/Lhatage) 参与 Clash Meow 项目。
+
 ## 上游项目
 
 - [Meow](https://github.com/meow-rs/meow-rs) 提供代理内核。[上游许可](meow-rs-core/official-release/meow-v0.32.0-x86_64-pc-windows-msvc/LICENSE) 随源码保留。

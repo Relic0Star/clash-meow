@@ -314,7 +314,9 @@ function members(){
  }
  return quick.slice(0,6);
 }
-const delayClass=ms=>'delay '+(ms===0?'bad':ms>300?'slow':'');
+const FAILED_DELAY=-2;
+const delayClass=ms=>'delay '+(ms===0||ms===FAILED_DELAY?'bad':ms>300?'slow':'');
+const delayLabel=ms=>ms===-1?tr('测速中'):ms===FAILED_DELAY?tr('测试失败'):ms===0?tr('超时'):ms+' ms';
 function showDelay(name,ms){
  if(ms===undefined){
   delays.delete(name);
@@ -323,7 +325,7 @@ function showDelay(name,ms){
  for(const button of delayButtons.get(name)||[]){
   button.className=delayClass(ms);
   if(ms==null)button.innerHTML=icon('speed')+tr('测速');
-  else button.textContent=ms===-1?tr('测速中'):ms===0?tr('超时'):ms+' ms';
+  else button.textContent=delayLabel(ms);
  }
 }
 function selectionCaption(){
@@ -362,7 +364,7 @@ function nodes(){
  return '<div class="grid">'+visible.map(m=>{
   const n=m.name,r=model.records[n],selected=g.now===n,ms=delays.has(n)?delays.get(n):r?.history?.at(-1)?.delay;
   const place=locationOf(n,m.kind==='node');
-  const label=ms===-1?tr('测速中'):ms===0?tr('超时'):ms?ms+' ms':icon('speed')+tr('测速');
+  const label=ms==null?icon('speed')+tr('测速'):delayLabel(ms);
   return `<div class="node ${selected?'selected':''}"><button class="pick" data-action="pick" data-value="${esc(n)}" title="${esc(n)}">${flagTile(place)}<div><strong>${esc(place.name)}</strong><small class="ellipsis"><span class="picked">${tr('✓ 已选 · ')}</span>${place.label?esc(place.label)+' · ':''}${esc(r?.type||tr('策略组'))}</small></div></button>${canLocate(n)&&m.kind!=='unresolved'?btn('delay',label,n,delayClass(ms)):''}</div>`;
  }).join('')+'</div>'+(list.length>limit?btn('more',tr('加载更多 · 共 {0} 条',list.length),'','flat'):'');
 }
@@ -446,6 +448,7 @@ function updateTun(data){
 }
 async function switchTun(enable){
  if(tunBusy()||tunRequest)return;
+ cancelProbes();
  const previous=tun;
  tunRequest=true;tunRevision++;
  tun={...tun,pending:enable,error:null};paintTun();
@@ -1134,7 +1137,7 @@ function paintChange(){
 }
 function startChange(kind,fn){
  if(changing)return;
- if(['activate','update','chain','privacy','apps','accelerator'].includes(kind))stopBatch();
+ if(['activate','chain','privacy','apps','accelerator'].includes(kind))cancelProbes();
  changing=kind;paintChange();
  void (async()=>{
   try{await fn()}catch(e){notice(tr(e.message))}
@@ -1156,7 +1159,8 @@ async function run(fn){
   if(refreshQueued){refreshQueued=false;void run(refresh)}
  }
 }
-let testGeneration=0,probeSession=new AbortController();
+let probeSession=new AbortController();
+const singles=new Map();
 function paintBatch(){
  const button=document.querySelector('[data-action=batch]');
  if(button)button.innerHTML=icon('speed')+tr(batch?'停止测速':page==='home'?'测速':'批量测速');
@@ -1169,24 +1173,31 @@ function stopBatch(){
  for(const [name,ms] of previous.pending)showDelay(name,ms);
  paintBatch();
 }
-function resetTests(){
+function cancelProbes(){
  stopBatch();
- testGeneration++;delays.clear();
  probeSession.abort();probeSession=new AbortController();
+ for(const [name,ms] of singles)showDelay(name,ms);
+ singles.clear();
+}
+function resetTests(){
+ cancelProbes();
+ delays.clear();
 }
 async function test(n){
  if(delays.get(n)===-1)return;
- const generation=testGeneration,signal=probeSession.signal;
+ const signal=probeSession.signal;
+ singles.set(n,delays.get(n));
  showDelay(n,-1);
- let ms=0;
+ let ms=FAILED_DELAY;
  try{
   const result=await invoke('plugin:mihomo|delay_proxy_by_name',{proxyName:n,testUrl:'https://cp.cloudflare.com/generate_204',timeout:8000,signal});
-  ms=result.delay||0;
+  if(Number.isSafeInteger(result.delay)&&result.delay>=0)ms=result.delay;
  }catch{}
- if(!signal.aborted&&generation===testGeneration)showDelay(n,ms);
+ if(!signal.aborted){singles.delete(n);showDelay(n,ms)}
 }
-async function testPage(job,names){
+async function testPage(job,names,refill){
  const signal=job.controller.signal;
+ let remaining=names.length;
  for(const n of names){
   job.pending.set(n,delays.get(n));
   showDelay(n,-1);
@@ -1204,35 +1215,46 @@ async function testPage(job,names){
    const lines=(rest+decoder.decode(value,{stream:true})).split('\n');
    rest=lines.pop();
    for(const line of lines){
-    const [i,ms]=JSON.parse(line);
-    if(!Number.isInteger(i)||!job.pending.has(names[i])||!Number.isSafeInteger(ms)||ms<0)throw Error();
+    const [i,ms,reason]=JSON.parse(line);
+    if(!Number.isInteger(i)||i<0||i>=names.length||!job.pending.has(names[i])||!Number.isSafeInteger(ms)||ms<0)throw Error();
     job.pending.delete(names[i]);
-    showDelay(names[i],ms);
+    remaining--;
+    showDelay(names[i],reason==='failed'?FAILED_DELAY:ms);
    }
+   if(remaining>0&&job.pending.size<8)refill();
   }
-  if(rest||job.pending.size)throw Error();
+  if(rest||remaining)throw Error();
  }finally{reader.releaseLock()}
 }
-async function testAll(){
+function testAll(){
  if(batch)return stopBatch();
- const todo=[...new Set(members().filter(m=>m.kind!=='unresolved'&&canLocate(m.name)).map(m=>m.name))];
+ const todo=[...new Set(members().filter(m=>m.kind!=='unresolved'&&canLocate(m.name)&&!singles.has(m.name)).map(m=>m.name))];
  if(!todo.length)return notice(tr('没有可测速的节点'));
  const job=batch={controller:new AbortController(),pending:new Map()};
  paintBatch();
- let total=0;
- try{
-  for(let i=0;batch===job&&i<todo.length;i+=512){
-   const names=todo.slice(i,i+512).filter(n=>delays.get(n)!==-1);
-   if(names.length)await testPage(job,names);
-   total+=names.length;
+ let cursor=0,active=0,total=0;
+ // Overlap only the tail of a slow page. The manager shares eight slots
+ // across both streams, so a stalled node cannot idle the other seven.
+ function refill(){
+  if(batch!==job||active>=2||job.pending.size>=8)return;
+  while(cursor<todo.length){
+   const names=todo.slice(cursor,cursor+512).filter(n=>!singles.has(n));
+   cursor+=512;
+   if(!names.length)continue;
+   total+=names.length;active++;
+   testPage(job,names,refill).then(()=>{
+    active--;refill();
+   },()=>{
+    if(batch===job){stopBatch();notice(tr('测速中断，已保留完成的结果'))}
+   });
+   return;
   }
-  if(batch===job&&total)notice(tr("已完成 {0} 个节点的测速",total));
- }catch{
-  if(batch===job){stopBatch();notice(tr('测速中断，已保留完成的结果'))}
- }finally{if(batch===job){batch=null;paintBatch()}}
+  if(!active){batch=null;paintBatch();notice(tr("已完成 {0} 个节点的测速",total))}
+ }
+ refill();
 }
 async function patch(payload){
- if(!payload.mode)stopBatch();
+ if(!payload.mode)cancelProbes();
  await send('/api/ui/settings','PATCH',payload);
  if(!payload.mode)resetTests();
  await refresh();notice(tr('配置已保存'));
@@ -1241,6 +1263,7 @@ const importNotice=(message,n)=>notice(n?message+' · '+tr('已跳过 {0} 个无
 const profilePath=id=>'/api/profiles/'+encodeURIComponent(id);
 async function profileAction(a,id){
  const path=profilePath(id),wasActive=id===profiles.current;
+ if(a==='update'&&wasActive)cancelProbes();
  let changed=a==='activate',skipped=0;
  if(a==='delete')await send(path,'DELETE');
  else if(a==='activate')await send(path+'/activate');
@@ -1319,7 +1342,7 @@ async function action(a,v){
   enter(document.querySelector('.node.selected'),[{transform:'scale(.975)'},{transform:'scale(1)'}],200);if(a==='pick'&&group()?.now!==v)notice(tr('内核当前选择为 ')+group()?.now);return;
  }
  if(a==='more'){limit+=200;return renderList()}
- if(a==='restart'){stopBatch();await invoke('restart_core');resetTests();return refresh()}
+ if(a==='restart'){cancelProbes();await invoke('restart_core');resetTests();return refresh()}
  if(a==='option'){
   const next=!cfg[v];
   document.querySelector('[data-action=option][data-value="'+v+'"]')?.setAttribute('aria-checked',String(next));

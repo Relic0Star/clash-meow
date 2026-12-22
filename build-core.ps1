@@ -41,7 +41,7 @@ foreach ($key in 'PATH','LIBCLANG_PATH','CARGO_TARGET_DIR','MEOW_VERSION_SUFFIX'
 }
 try {
     $env:MEOW_WINTUN_DLL = (Resolve-Path -LiteralPath $driver).Path
-    $env:MEOW_VERSION_SUFFIX = '-clash.7'
+    $env:MEOW_VERSION_SUFFIX = '-clash.8'
     $env:CARGO_TARGET_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDirectory)
     if (!$env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '6' }
     if (!$env:CMAKE_BUILD_PARALLEL_LEVEL) { $env:CMAKE_BUILD_PARALLEL_LEVEL = $env:CARGO_BUILD_JOBS }

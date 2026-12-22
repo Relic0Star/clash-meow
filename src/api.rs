@@ -2361,6 +2361,8 @@ async fn measure_delay(
     Ok(Json(sample))
 }
 
+pub(crate) const BATCH_WIDTH: usize = 8;
+
 // One browser connection for a whole page of results. The response body owns
 // the futures, so disconnection drops queued and in-flight requests together.
 async fn batch_delays(
@@ -2369,8 +2371,7 @@ async fn batch_delays(
     Json(names): Json<Vec<String>>,
 ) -> Result<impl IntoResponse, ApiError> {
     use futures_util::{stream, StreamExt};
-    const WIDTH: usize = 8;
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(WIDTH);
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BATCH_WIDTH);
     if !privacy::local_origin(&headers, state.manager_port) {
         return Err((StatusCode::FORBIDDEN, "Invalid origin".into()));
     }
@@ -2384,9 +2385,19 @@ async fn batch_delays(
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid batch".into()));
     }
+    // Register before sending the first request. Never wait through a reload
+    // and then start probing names from the old subscription against the new one.
+    let mut session = {
+        let _guard = state
+            .config_change
+            .try_lock()
+            .map_err(|_| (StatusCode::CONFLICT, "正在应用配置，请稍后再操作".into()))?;
+        state.meow.lock().await.probe_session()
+    };
+    let state = Arc::new(state);
     let results = stream::iter(names.into_iter().enumerate())
         .map(move |(index, name)| {
-            let state = state.clone();
+            let state = Arc::clone(&state);
             async move {
                 let _permit = SLOTS.acquire().await.expect("static probe limiter");
                 // A failed node also returns HTTP 503. Only a lost controller
@@ -2397,20 +2408,29 @@ async fn batch_delays(
                 let request = controller_request(&state, reqwest::Method::GET, &path)
                     .await
                     .map_err(ended)?;
-                let delay = measure_delay(
+                let result = measure_delay(
                     request,
                     "https://cp.cloudflare.com/generate_204",
                     8000,
                     None,
                 )
-                .await
-                .ok()
-                .and_then(|Json(sample)| sample["delay"].as_u64())
-                .unwrap_or_default();
-                Ok::<_, std::io::Error>(format!("[{index},{delay}]\n"))
+                .await;
+                // Preserve the first two fields for older clients. A rejected
+                // connection is different from an elapsed probe deadline.
+                let row = match result {
+                    Ok(Json(sample)) => format!("[{index},{}]\n", sample["delay"]),
+                    Err((StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT, _)) => {
+                        format!("[{index},0]\n")
+                    }
+                    Err(_) => format!("[{index},0,\"failed\"]\n"),
+                };
+                Ok::<_, std::io::Error>(row)
             }
         })
-        .buffer_unordered(WIDTH);
+        .buffer_unordered(BATCH_WIDTH)
+        .take_until(async move {
+            let _ = session.changed().await;
+        });
     Ok((
         [
             (axum::http::header::CONTENT_TYPE, "application/x-ndjson"),

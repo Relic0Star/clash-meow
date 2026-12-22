@@ -113,6 +113,9 @@ pub struct MeowCore {
     lease: Option<crate::api::service::Lease>,
     // Never reuse a socket across different child processes, even at the same address.
     controller: Option<reqwest::Client>,
+    // A batch may outlive the WebView or be started by another local window.
+    // Wake its stream as soon as a different route table or process takes over.
+    probes: tokio::sync::watch::Sender<()>,
     pub(crate) overview: Arc<crate::api::OverviewSample>,
     runtime_file: Option<crate::app_routing::RuntimeFile>,
     last_error: Option<String>,
@@ -128,6 +131,7 @@ impl MeowCore {
             #[cfg(windows)]
             lease: None,
             controller: None,
+            probes: tokio::sync::watch::channel(()).0,
             overview: Default::default(),
             runtime_file: None,
             last_error: None,
@@ -145,6 +149,7 @@ impl MeowCore {
 
     #[cfg(windows)]
     pub(crate) fn attach(&mut self, lease: crate::api::service::Lease) -> Result<()> {
+        self.cancel_probes();
         self.controller = Some(
             reqwest::Client::builder()
                 .no_proxy()
@@ -190,6 +195,7 @@ impl MeowCore {
             }
             self.child = None;
         }
+        self.cancel_probes();
         self.controller = None;
         if let Err(error) = check_listeners(config, None) {
             self.state = Status::Error;
@@ -198,7 +204,7 @@ impl MeowCore {
         }
         let controller = reqwest::Client::builder()
             .no_proxy()
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(crate::api::BATCH_WIDTH)
             .pool_idle_timeout(std::time::Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(4))
@@ -272,6 +278,7 @@ impl MeowCore {
     }
 
     pub async fn stop(&mut self) -> Result<(), Error> {
+        self.cancel_probes();
         #[cfg(windows)]
         if let Some(lease) = self.lease.take() {
             lease.close().await;
@@ -320,6 +327,14 @@ impl MeowCore {
         } else {
             self.state.clone()
         }
+    }
+
+    pub(crate) fn probe_session(&self) -> tokio::sync::watch::Receiver<()> {
+        self.probes.subscribe()
+    }
+
+    pub(crate) fn cancel_probes(&self) {
+        self.probes.send_replace(());
     }
 
     pub fn controller(&mut self) -> Option<reqwest::Client> {

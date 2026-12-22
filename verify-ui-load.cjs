@@ -86,6 +86,56 @@ async function free(){
    assert.deepEqual(calls,{calls:3000,requests:6});
    await p.fill('#search','Frankfurt 2998');assert.equal(await p.innerText('.delay'),'36 ms');
    console.log('PASS paging, preserved selection, all 3000 delay results including unrendered nodes');
+   await p.fill('#search','');
+   const overlap=await p.evaluate(async()=>{
+    const original=window.fetch,encoder=new TextEncoder();
+    let requests=0,open=0,maxOpen=0,firstDone=false,overlapped=false;
+    const seen=new Set(),start=performance.now();
+    window.fetch=(url,opts)=>{
+     if(!String(url).endsWith('/api/ui/delays'))return original(url,opts);
+     const names=JSON.parse(opts.body),id=++requests;
+     for(const name of names)seen.add(name);
+     maxOpen=Math.max(maxOpen,++open);
+     if(id===2)overlapped=!firstDone;
+     return Promise.resolve(new Response(new ReadableStream({start(c){
+      const send=(i,ms)=>JSON.stringify([i,ms])+'\n';
+      const rows=names.map((n,i)=>send(i,36));
+      if(id===1){
+       c.enqueue(encoder.encode(rows.slice(1).join('')));
+       setTimeout(()=>{firstDone=true;open--;c.enqueue(encoder.encode(send(0,36)));c.close()},300);
+      }else{
+       open--;c.enqueue(encoder.encode(rows.join('')));c.close();
+      }
+     }})));
+    };
+    try{
+     document.querySelector('#actions [data-action=batch]').click();
+     while(document.querySelector('#actions [data-action=batch]').textContent.includes('停止')&&performance.now()-start<5000)await new Promise(r=>setTimeout(r,10));
+     return {requests,maxOpen,overlapped,seen:seen.size,firstDone};
+    }finally{window.fetch=original}
+   });
+   assert.deepEqual(overlap,{requests:6,maxOpen:2,overlapped:true,seen:3000,firstDone:true});
+   assert.equal(await p.locator('.delay').filter({hasText:'测速中'}).count(),0);
+   console.log('PASS slow tail overlaps next page with two streams and no duplicate nodes');
+   await p.evaluate(()=>{
+    const original=window.fetch;
+    window.fetch=(url,opts)=>{
+     if(!String(url).endsWith('/api/ui/delays'))return original(url,opts);
+     window.fetch=original;
+     return Promise.resolve(new Response('[0,0]\n[1,0,"failed"]\n[2,99'));
+    };
+   });
+   await go('batch');
+   await p.waitForFunction(()=>document.querySelector('#toast').textContent.includes('测速中断'));
+   for(const [i,label] of ['超时','测试失败','36 ms'].entries()){
+    assert.equal(await p.locator('.delay[data-value="'+names[i]+'"]').innerText(),label);
+   }
+   await p.fill('#search','Tokyo 0');assert.equal(await p.innerText('.delay'),'超时');
+   await p.fill('#search','Singapore 1');
+   assert.equal(await p.locator('.delay[data-value="Singapore 1"]').innerText(),'测试失败');
+   await p.fill('#search','');
+   assert.equal(await p.locator('.delay').filter({hasText:'测速中'}).count(),0);
+   console.log('PASS truncated stream preserves received results and rolls back incomplete rows');
   }
   await go('profiles');await go('import');
   let release,started;const gate=new Promise(r=>release=r),inFlight=new Promise(r=>started=r);
@@ -143,24 +193,31 @@ async function free(){
    assert.equal(await p.evaluate(()=>window.batchCalls),1);
    // The selected card is pinned above the subscription's original order.
    assert.equal(await p.locator('.delay[data-value="'+names[0]+'"]').innerText(),'19 ms');
-   assert.equal(await p.locator('.delay[data-value="'+names[1]+'"]').innerText(),'36 ms');
+   assert.equal(await p.locator('.delay[data-value="'+names[1]+'"]').innerText(),'测试失败');
    assert.equal(await p.locator('.delay').filter({hasText:/测速中|999 ms/}).count(),0);
    await p.evaluate(()=>window.restoreFetch());
    console.log('PASS cancel queued probes, preserve completed and previous samples, ignore late replies');
    await p.evaluate(()=>{
     const original=window.fetch;window.aborted=0;window.probes=0;
     window.fetch=(url,opts)=>{
-     if(String(url).includes('/delay?')){window.probes++;return Promise.resolve(Response.json({delay:17}))}
+     if(String(url).includes('/delay?')){
+      if(++window.probes===1)return new Promise(resolve=>opts.signal.addEventListener('abort',()=>{
+       window.aborted++;resolve(Response.json({delay:999}));
+      },{once:true}));
+      return Promise.resolve(Response.json({delay:17}));
+     }
      if(!String(url).endsWith('/api/ui/delays'))return original(url,opts);
      window.probes++;
      return new Promise((resolve,reject)=>opts.signal.addEventListener('abort',()=>{window.aborted++;reject(opts.signal.reason)},{once:true}));
     };
    });
-   await go('batch');await p.waitForFunction(()=>window.probes===1);
-   await go('settings');await go('restart');
-   await p.waitForFunction(()=>window.aborted===1);await go('nodes');
    await p.locator('.delay').first().click();
-   await p.waitForFunction(()=>document.querySelector('.delay')?.textContent==='17 ms'&&window.probes===2);
+   await go('batch');await p.waitForFunction(()=>window.probes===2);
+   await go('settings');await go('restart');
+   await p.waitForFunction(()=>window.aborted===2);await go('nodes');
+   assert.equal(await p.locator('.delay').filter({hasText:/测速中|999 ms/}).count(),0);
+   await p.locator('.delay').first().click();
+   await p.waitForFunction(()=>document.querySelector('.delay')?.textContent==='17 ms'&&window.probes===3);
    console.log('PASS navigation during routing save, duplicate suppression and cancellation of old batch on restart');
   }
   await go('settings');

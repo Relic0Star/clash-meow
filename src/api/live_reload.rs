@@ -177,6 +177,7 @@ impl Prepared {
             .await?
             .timeout(Duration::from_secs(45))
             .json(&serde_json::json!({"payload": self.payload}));
+        state.meow.lock().await.cancel_probes();
         let mut rejected = false;
         let result = async {
             let response = request.send().await.map_err(internal_error)?;

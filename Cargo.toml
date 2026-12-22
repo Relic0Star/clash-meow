@@ -1,6 +1,6 @@
 [package]
 name = "clash-meow"
-version = "0.1.22"
+version = "0.1.24"
 edition = "2021"
 publish = false
 
@@ -52,7 +52,7 @@ windows = { version = "0.58", features = ["Win32_Foundation", "Win32_NetworkMana
 
 [package.metadata.bundle]
 name = "Clash Meow"
-version = "0.1.22"
+version = "0.1.24"
 identifier = "com.clashmeow.app"
 short_description = "A Clash-compatible proxy tool"
 long_description = """
@@ -63,7 +63,7 @@ It supports various proxy protocols and provides comprehensive rule-based traffi
 [package.metadata.bundle.windows]
 license = "LICENSE"
 icon = "icon.ico"
-version = "0.1.22"
+version = "0.1.24"
 manufacturer = "Clash Meow Team"
 publisher_url = "https://github.com/Relic0Star/clash-meow"
 

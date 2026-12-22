@@ -656,21 +656,15 @@ impl ProxyAdapter for TrojanAdapter {
             let header = self.build_header(metadata, CMD_CONNECT, &mut hdr_buf)?;
             // Race only the outer transport. Exactly one socket may receive
             // the authenticated header, even if both dials finish together.
-            let fresh = async {
-                let raw = self
-                    .dialer
-                    .dial(&self.server, self.port, false)
-                    .await
-                    .map_err(MeowError::Io)?;
-                self.transport.connect(raw).await
-            };
-            let mut stream = tokio::select! {
-                biased;
-                Some(stream) = self.spare.claim() => stream,
-                result = fresh => result?,
-            };
+            let dial = self
+                .spare
+                .connect_tls(&self.server, self.port, &self.transport, &self.dialer)
+                .await?;
+            let mut stream = dial.stream;
             stream.write_all(header).await.map_err(MeowError::Io)?;
-            self.preconnect();
+            if !dial.preconnected {
+                self.preconnect();
+            }
             return Ok(Box::new(StreamConn(stream)));
         }
         let stream = self
