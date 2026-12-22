@@ -92,7 +92,8 @@ rules: ["MATCH,DIRECT"]
     assert.equal(runtimeConfig['unified-delay'], true);
     assert.equal(runtimeConfig['tcp-concurrent'], true);
     assert.equal(runtimeConfig['vision-preconnect'], true);
-    await invoke('patch_clash_config', {payload: {'vision-preconnect': false}});
+    const options = ['vision-preconnect', 'unified-delay', 'tcp-concurrent'];
+    await invoke('patch_clash_config', {payload: Object.fromEntries(options.map(k=>[k,false]))});
     assert.equal((await invoke('get_runtime_config'))['vision-preconnect'], false);
     assert.equal(runtimeConfig.tun['auto-route'], true);
     assert.equal((await send('/api/core/tun', 'PUT', {enable:false})).enable, false);
@@ -148,13 +149,16 @@ rules: ["MATCH,DIRECT"]
     await invoke('patch_profiles_config', { profiles: { current: other.id.id } });
     assert.ok((await invoke('get_proxy_view')).groups.some(g => g.name === '另一组'));
     assert.equal((await invoke('get_runtime_config'))['vision-preconnect'], false);
-    await invoke('patch_clash_config', {payload: {'vision-preconnect': true}});
-    assert.equal((await invoke('get_runtime_config'))['vision-preconnect'], true);
+    const afterSwitch = await invoke('get_runtime_config');
+    for(const key of options) assert.equal(afterSwitch[key],false,key);
+    await invoke('patch_clash_config', {payload: Object.fromEntries(options.map(k=>[k,true]))});
+    const restored = await invoke('get_runtime_config');
+    for(const key of options) assert.equal(restored[key],true,key);
     await send('/api/core/stop');
     await assert.rejects(invoke('get_proxy_view'), /核心未运行/);
     assert.equal(starts, 1);
     assert.equal((await invoke('get_runtime_state')).coreHealthy, false);
-    console.log('PASS startup, authentication, nested groups, selection refresh, pin/unpin, delay timeout, restart, profile switch, Vision preference and stop');
+    console.log('PASS startup, authentication, nested groups, selection refresh, pin/unpin, delay timeout, restart, profile switch, all three connection preferences and stop');
   } finally {
     if (app.exitCode === null) {
       if (owned) await fetch(origin + '/api/core/stop', {method: 'POST', signal: AbortSignal.timeout(3000)}).catch(() => {});

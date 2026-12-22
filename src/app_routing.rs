@@ -42,6 +42,13 @@ pub enum GameExit {
     Socks(u16),
 }
 
+pub(crate) fn valid_adapter_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.len() <= 1024
+        && !name.chars().any(char::is_control)
+}
+
 fn path(config: &Path) -> PathBuf {
     config.with_file_name("data").join("app-routing.json")
 }
@@ -105,12 +112,7 @@ impl Routing {
             bail!("请选择游戏进程和加速器出口");
         }
         match &self.exit {
-            Some(GameExit::Adapter(name))
-                if name.trim().is_empty()
-                    || name.trim() != name
-                    || name.len() > 1024
-                    || name.chars().any(char::is_control) =>
-            {
+            Some(GameExit::Adapter(name)) if !valid_adapter_name(name) => {
                 bail!("请选择有效的加速器网卡")
             }
             Some(GameExit::Socks(0)) => bail!("请输入有效的加速器端口"),
@@ -315,24 +317,38 @@ pub struct RuntimeFile {
     _file: fs::File,
 }
 
-// Cold starts and controller reloads must use identical routing and strictness.
+// Apply the same routing policy for local starts, service starts and reloads.
+// The service transports a typed Config and the process flag separately.
+pub(crate) fn apply_runtime(
+    config: &mut Config,
+    selection: &crate::proxy_chain::Chain,
+    routing: &Routing,
+) -> Result<bool> {
+    routing.check_exit(config)?;
+    selection.apply(config)?;
+    let routed = routing.apply(config);
+    if selection.enabled || routing.dedicated_exit() {
+        config.strict = true;
+    }
+    Ok(routed && routing.active().is_some_and(|names| !names.is_empty()))
+}
+
+pub(crate) fn document(config: &Config, processes: bool) -> Result<String> {
+    let mut yaml = Vec::new();
+    if processes {
+        yaml.extend_from_slice(b"find-process-mode: always\n");
+    }
+    serde_yaml::to_writer(&mut yaml, config)?;
+    Ok(String::from_utf8(yaml)?)
+}
+
 pub fn runtime_yaml(
     mut config: Config,
     selection: &crate::proxy_chain::Chain,
     routing: &Routing,
 ) -> Result<String> {
-    routing.check_exit(&config)?;
-    selection.apply(&mut config)?;
-    let routed = routing.apply(&mut config);
-    let mut yaml = String::new();
-    if selection.enabled || routing.dedicated_exit() {
-        config.strict = true;
-    }
-    if routed && routing.active().is_some_and(|names| !names.is_empty()) {
-        yaml.push_str("find-process-mode: always\n");
-    }
-    yaml.push_str(&serde_yaml::to_string(&config)?);
-    Ok(yaml)
+    let processes = apply_runtime(&mut config, selection, routing)?;
+    document(&config, processes)
 }
 
 impl RuntimeFile {

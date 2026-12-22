@@ -215,6 +215,8 @@ pub use wireguard::{WireGuardAdapter, WireGuardConfig};
 pub(crate) mod vless;
 #[cfg(feature = "vless")]
 pub mod vless_adapter;
+#[cfg(feature = "vless-vision")]
+mod preconnect;
 
 #[cfg(feature = "vmess")]
 pub mod vmess;

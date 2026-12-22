@@ -53,6 +53,8 @@ pub enum TrojanTransportMode {
 }
 
 pub struct TrojanAdapter {
+    #[cfg(feature = "vless-vision")]
+    spare: crate::preconnect::Slot,
     name: SmolStr,
     server: SmolStr,
     port: u16,
@@ -138,6 +140,8 @@ impl TrojanAdapter {
         let hex_password = hex::encode(hasher.finalize());
 
         Self {
+            #[cfg(feature = "vless-vision")]
+            spare: crate::preconnect::Slot::default(),
             name: SmolStr::from(name),
             server: SmolStr::from(server),
             port,
@@ -230,6 +234,22 @@ impl TrojanAdapter {
         out[pos..pos + 2].copy_from_slice(b"\r\n");
         pos += 2;
         Ok(&out[..pos])
+    }
+
+    #[cfg(feature = "vless-vision")]
+    fn may_preconnect(&self, metadata: &Metadata) -> bool {
+        #[cfg(feature = "mux")]
+        if self.mux.is_some() {
+            return false;
+        }
+        self.transport_mode == TrojanTransportMode::Tcp
+            && crate::preconnect::eligible(metadata, &self.transport, self.dialer.as_ref())
+    }
+
+    #[cfg(feature = "vless-vision")]
+    fn preconnect(&self) {
+        self.spare
+            .prepare_tls(&self.server, self.port, &self.transport, &self.dialer);
     }
 
     /// Open the configured transport and write the Trojan request header.
@@ -613,6 +633,13 @@ impl ProxyAdapter for TrojanAdapter {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        #[cfg(feature = "vless-vision")]
+        if crate::preconnect::selection_only(metadata) {
+            if self.may_preconnect(metadata) {
+                self.preconnect();
+            }
+            return Err(MeowError::NotSupported("preconnect only".into()));
+        }
         debug!(
             "Trojan connecting to {} via {}",
             metadata.remote_address(),
@@ -622,6 +649,29 @@ impl ProxyAdapter for TrojanAdapter {
         if let Some(mux) = &self.mux {
             let conn = mux.open_stream_for(metadata, "trojan").await?;
             return Ok(Box::new(conn));
+        }
+        #[cfg(feature = "vless-vision")]
+        if self.may_preconnect(metadata) {
+            let mut hdr_buf = [0u8; TROJAN_HEADER_BUF_SIZE];
+            let header = self.build_header(metadata, CMD_CONNECT, &mut hdr_buf)?;
+            // Race only the outer transport. Exactly one socket may receive
+            // the authenticated header, even if both dials finish together.
+            let fresh = async {
+                let raw = self
+                    .dialer
+                    .dial(&self.server, self.port, false)
+                    .await
+                    .map_err(MeowError::Io)?;
+                self.transport.connect(raw).await
+            };
+            let mut stream = tokio::select! {
+                biased;
+                Some(stream) = self.spare.claim() => stream,
+                result = fresh => result?,
+            };
+            stream.write_all(header).await.map_err(MeowError::Io)?;
+            self.preconnect();
+            return Ok(Box::new(StreamConn(stream)));
         }
         let stream = self
             .open_transport_with_header(metadata, CMD_CONNECT)
@@ -694,8 +744,10 @@ impl ProxyAdapter for TrojanAdapter {
 
     /// Issue #695: close every pooled mux session so the next dial opens a
     /// fresh physical connection (see `MuxClient::reset`).
-    #[cfg(feature = "mux")]
     fn reset_sessions(&self) {
+        #[cfg(feature = "vless-vision")]
+        self.spare.reset();
+        #[cfg(feature = "mux")]
         if let Some(mux) = &self.mux {
             mux.reset();
         }
@@ -709,6 +761,33 @@ impl ProxyAdapter for TrojanAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vless-vision")]
+    #[tokio::test]
+    async fn preconnect_excludes_ws_and_internal_dials() {
+        let mut a = TrojanAdapter::new(
+            "test",
+            "127.0.0.1",
+            443,
+            "test",
+            "example.com",
+            false,
+            true,
+            Arc::new(crate::dialer::DirectDialer),
+        );
+        assert_eq!(
+            a.may_preconnect(&Metadata::default()),
+            *crate::preconnect::PRECONNECT_ENABLED
+        );
+        for conn_type in [meow_common::ConnType::Inner, meow_common::ConnType::Tunnel] {
+            assert!(!a.may_preconnect(&Metadata {
+                conn_type,
+                ..Default::default()
+            }));
+        }
+        a.transport_mode = TrojanTransportMode::WebSocket;
+        assert!(!a.may_preconnect(&Metadata::default()));
+    }
 
     #[tokio::test]
     async fn read_packet_handles_coalesced_frames() {

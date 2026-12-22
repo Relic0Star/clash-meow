@@ -587,7 +587,7 @@ impl ProxySelection for UrlTestGroup {
         self.force_set(Some(name));
         #[cfg(feature = "vless-vision")]
         if let Some(proxy) = self.fixed_proxy_if_alive().filter(|p| p.name() == name) {
-            crate::vless_adapter::prepare_selected(proxy.as_ref()).await;
+            crate::preconnect::prepare_selected(proxy.as_ref()).await;
         }
         Ok(())
     }

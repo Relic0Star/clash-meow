@@ -20,7 +20,7 @@ const paths={
  connections:'M9 15l6-6M6 12l-2 2a4.2 4.2 0 0 0 6 6l4-4M18 12l2-2a4.2 4.2 0 0 0-6-6l-4 4',
  rules:'M4 5h16M4 12h16M4 19h16M8 3v4M16 10v4M10 17v4',
  logs:'M5 3h10l4 4v14H5zM9 10h6M9 14h6M9 18h3',
- settings:'M10 3h4l1 2 3 1 2 3-1 3 1 3-2 3-3 1-1 2h-4l-1-2-3-1-2-3 1-3-1-3 2-3 3-1zM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+ settings:'M10 2h4l.6 2.5 1.9.8L18.7 4l2.8 3-1.4 2.1.7 1.7L23 11v3l-2.5.6-.8 1.9 1.3 2.1-2.8 2.7-2.1-1.3-1.7.6L14 23h-4l-.5-2.5-1.8-.7-2.1 1.3-2.8-2.8 1.4-2.1-.7-1.8L1 14v-3l2.5-.6.7-1.9L3 6.4l2.8-2.7 2.1 1.4 1.6-.7L10 2ZM15.6 12.3a3.6 3.6 0 1 1-7.2 0 3.6 3.6 0 1 1 7.2 0',
  power:'M12 3v9M7 6a8 8 0 1 0 10 0',tun:'M12 2 3 6v5q0 7 9 11 9-4 9-11V6Z M8 12l3 3 5-6',
  speed:'M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6',more:'M9 6l6 6-6 6',refresh:'M20 10a8 8 0 1 0-1 7M20 4v6h-6',add:'M12 4v16M4 12h16'
 };
@@ -37,7 +37,7 @@ const art=`<svg class="art" viewBox="0 0 540 230" preserveAspectRatio="xMaxYMax 
 <path d="M493 188l14-36-8 3 13-28-7 4 13-34 13 35-7-4 13 29-9-5 13 35"/></g></svg>`;
 const btn=(a,label,val='',cls='')=>`<button data-action="${a}" data-value="${esc(val)}" class="${cls}">${label}</button>`;
 const empty=t=>`<div class="card empty">${esc(t)}</div>`;
-let page='home',info={},sys={},tun={},runtime={},model={},groups=[],groupName='',profiles={},rules=[],connections=[],logs=[],cfg={},query='',busy=false,polling=false,timer,batch=0;
+let page='home',info={},sys={},tun={},runtime={},model={},groups=[],groupName='',profiles={},rules=[],connections=[],logs=[],cfg={},query='',busy=false,polling=false,timer,batch=null;
 const delays=new Map(), group=()=>groups.find(g=>g.name===groupName)||groups[0];
 const notice=(t,source='')=>{clearTimeout(timer);$('toast').dataset.source=source;$('toast').textContent=clean(t);$('toast').hidden=false;$('toast').classList.remove('leaving');
  timer=setTimeout(()=>{$('toast').classList.add('leaving');timer=setTimeout(()=>$('toast').hidden=true,165)},4250)};
@@ -263,16 +263,19 @@ function stats(){
  const num=root.querySelector('.num'),caption=connectionCount+tr(' 个连接');
  if(num.textContent!==caption)num.textContent=caption;
  const values=history.at(-1)||[0,0];
- let peak=1024;
- for(const [down,up] of history)peak=Math.max(peak,down,up);
+ let peak=1024,flat=true;
+ for(const [down,up] of history){
+  if(down||up)flat=false;
+  peak=Math.max(peak,down,up);
+ }
  const lines=root.querySelectorAll('polyline');
  root.querySelectorAll('.metric').forEach((metric,i)=>{
   const v=values[i]/1024,number=(v>=1024?v/1024:v).toFixed(1)+' ',unit=v>=1024?'MB/s':'KB/s';
   const text=metric.firstElementChild.nextSibling;
   if(text.data!==number)text.data=number;
   if(metric.lastElementChild.textContent!==unit)metric.lastElementChild.textContent=unit;
-  let points='0,61';
-  for(let j=0;j<history.length;j++)points+=' '+(45-history.length+j)*10+','+(61-history[j][i]/peak*55).toFixed(2);
+  let points=flat?'0,61 440,61':'0,61';
+  if(!flat)for(let j=0;j<history.length;j++)points+=' '+(45-history.length+j)*10+','+(61-history[j][i]/peak*55).toFixed(2);
   if(lines[i].getAttribute('points')!==points)lines[i].setAttribute('points',points);
  });
 }
@@ -313,10 +316,14 @@ function members(){
 }
 const delayClass=ms=>'delay '+(ms===0?'bad':ms>300?'slow':'');
 function showDelay(name,ms){
- delays.set(name,ms);
+ if(ms===undefined){
+  delays.delete(name);
+  ms=model.records?.[name]?.history?.at(-1)?.delay;
+ }else delays.set(name,ms);
  for(const button of delayButtons.get(name)||[]){
   button.className=delayClass(ms);
-  button.textContent=ms===-1?tr('测速中'):ms===0?tr('超时'):ms+' ms';
+  if(ms==null)button.innerHTML=icon('speed')+tr('测速');
+  else button.textContent=ms===-1?tr('测速中'):ms===0?tr('超时'):ms+' ms';
  }
 }
 function selectionCaption(){
@@ -398,7 +405,7 @@ function tunLabel(){
  if(tunBusy())return tun.pending?tr('正在启动虚拟网卡…'):tr('正在关闭虚拟网卡…');
  if(tun.enable)return tr('已启用 · 下次启动自动恢复');
  if(tun.saved)return tr('恢复失败，请重试或取消自动恢复');
- return tun.admin||tun.service?tr('开启后下次启动自动恢复'):tr('请在设置中安装或修复 TUN 服务');
+ return tun.admin||tun.service?tr('开启后下次启动自动恢复'):tr('点击齿轮安装或修复服务');
 }
 function paintTun(){
  const el=$('tunSwitch');
@@ -408,6 +415,7 @@ function paintTun(){
  el.setAttribute('aria-checked',String(!!tun.enable));
  el.dataset.target=String(pending?tun.pending:tun.enable);
  el.disabled=pending||!!tun.accelerator?.active||runtime.protected;
+ $('tunGear').disabled=pending||!!changing;
  const pick=$('acceleratorMode');
  if(pick)pick.disabled=pending||!!changing;
  const proxy=$('proxy')?.querySelector('[data-action=proxy]');
@@ -560,7 +568,8 @@ async function chainAction(a,v){
 function home(){
  return `<div class="hero"><div class="card scene" id="proxy">${control()}</div><div class="card stats" id="stats"></div></div>
  <div class="controls"><div class="card row"><div class="tools"><span class="tile">${icon('rules')}</span><h3>${tr('代理模式')}</h3></div>${info.chain?btn('chain',tr('链式代理')+icon('more'),'','flat'):`<div class="seg">${['rule','global','direct'].map((m,i)=>btn('mode',[tr('规则'),tr('全局'),tr('直连')][i],m,m===info.mode?'active':'')).join('')}</div>`}</div>
- <div class="card row" id="tunCard"><div class="tools"><span class="tile">${icon('tun')}</span><div><h3>${tr('TUN 模式')}</h3><small id="tunLabel" role="status">${tunLabel()}</small><button hidden id="tunForget" class="flat" data-action="forgetTun">${tr('取消自动恢复')}</button></div></div><button id="tunSwitch" class="switch" role="switch" aria-label="${tr('TUN 模式')}" aria-checked="${!!tun.enable}" data-action="tun"></button></div>${acceleratorCard()}</div>
+ <div class="card row" id="tunCard"><div class="tools"><span class="tile">${icon('tun')}</span><div><h3>${tr('TUN 模式')}</h3><small id="tunLabel" role="status">${tunLabel()}</small><button hidden id="tunForget" class="flat" data-action="forgetTun">${tr('取消自动恢复')}</button></div></div>
+ <div class="tunActions"><button type="button" id="tunGear" data-action="tunService" aria-haspopup="dialog" aria-label="${tr('TUN 服务')}" title="${tr('TUN 服务')}">${icon('settings')}</button><button id="tunSwitch" class="switch" role="switch" aria-label="${tr('TUN 模式')}" aria-checked="${!!tun.enable}" data-action="tun"></button></div></div>${acceleratorCard()}</div>
  ${info.chain?chainSummary():`<div class="row section"><div class="tools"><h2>${tr('快捷节点')}</h2><span class="pill ellipsis">${esc(group()?.name||tr('暂无策略组'))}</span></div><div class="tools">${btn('batch',icon('speed')+tr('测速'))}${btn('nodes',tr('全部节点')+icon('more'),'','flat')}</div></div><div id="list">${nodes()}</div>`}`;
 }
 // Only format visible rows. A search still counts matches past the current page.
@@ -903,22 +912,36 @@ function privacyDialog(){
  });
 }
 let tunService={};
+const serviceState=s=>tr(s.running?'正在运行 · 支持普通权限':s.installed?'服务已停止':'未安装');
+async function serviceDialog(){
+ const s=tunService=await get('/api/tun-service');
+ const locked=tun.enable||tunBusy()||runtime.protected;
+ const status='<div class="serviceStatus"><span class="tile">'+icon('tun')+'</span><strong role="status">'+serviceState(s)+'</strong>'+
+  (s.installed&&!locked?'<button type="button" class="flat" data-action="serviceRemove">'+tr('卸载服务')+'</button>':'')+'</div>';
+ const message=locked?tr('请先关闭 TUN 和网络保护'):tr('安装时需要 Windows 管理员授权。之后可用普通权限开启 TUN 和网络保护。');
+ dialog(tr('TUN 服务'),status+'<p>'+message+'</p>'+(locked?'':'<small>'+tr('将为当前账户安装随 Windows 启动的服务。仅在客户端请求时接管网络。')+'</small>'),
+  locked?tr('关闭'):tr(s.installed?'修复服务':'安装服务'),()=>{if(!locked)applyService(true)});
+}
 function servicePanel(){
  const s=tunService;
- return '<section class="table" id="servicePanel"><div class="line"><div class="tools"><span class="tile">'+icon('tun')+'</span><div><strong>'+tr('TUN 服务')+'</strong><small role="status">'+tr(s.running?'正在运行 · 支持普通权限':s.installed?'服务已停止':'未安装')+'</small></div></div><div class="tools">'+
+ return '<section class="table" id="servicePanel"><div class="line"><div class="tools"><span class="tile">'+icon('tun')+'</span><div><strong>'+tr('TUN 服务')+'</strong><small role="status">'+serviceState(s)+'</small></div></div><div class="tools">'+
   btn('serviceInstall',tr(s.installed?'修复服务':'安装服务'))+(s.installed?btn('serviceRemove',tr('卸载服务'),'','flat'):'')+'</div></div><div class="line"><small>'+tr('安装时需要 Windows 管理员授权。之后可用普通权限开启 TUN 和网络保护。')+'</small></div></section>';
 }
 function changeService(install){
+ if($('modal').open)$('modal').close();
  const title=tr(install?tunService.installed?'修复服务':'安装服务':'卸载服务');
- confirmAction(title,tr(install?'将为当前账户安装随 Windows 启动的服务。仅在客户端请求时接管网络。':'卸载后，开启 TUN 和网络保护需要管理员权限。'),()=>startChange('service',async()=>{
+ confirmAction(title,tr(install?'将为当前账户安装随 Windows 启动的服务。仅在客户端请求时接管网络。':'卸载后，开启 TUN 和网络保护需要管理员权限。'),()=>applyService(install));
+}
+function applyService(install){
+ startChange('service',async()=>{
   await send('/api/tun-service','PUT',{install,confirm:true});
   notice(tr(install?'TUN 服务已启动':'TUN 服务已卸载'));
- }));
+ });
 }
 function settings(){
  return '<div class="stack">'+updatePanel()+servicePanel()+'<div class="table">'+[['port',tr('HTTP 端口')],['socks-port',tr('SOCKS 端口')],['mixed-port',tr('混合端口')]].map(([k,t])=>`<div class="line">${t}<strong>${cfg[k]||tr('关闭')}</strong></div>`).join('')+
  `<div class="line">${tr('本地监听端口')}${btn('ports',tr('修改端口'))}</div></div><div class="table">`+
- [['unified-delay',tr('统一延迟'),tr('预热连接后再测量响应时间')],['tcp-concurrent',tr('TCP 并发连接'),tr('同时尝试多个解析地址')],['vision-preconnect',tr('Vision 预连接'),tr('切换或使用节点后提前握手，加快下次访问，稍增流量')]].map(([k,t,s])=>`<div class="line"><div>${t}<small>${s}</small></div><button role="switch" class="switch" data-action="option" data-value="${k}" aria-label="${t}" aria-checked="${!!cfg[k]}"></button></div>`).join('')+
+ [['unified-delay',tr('统一延迟'),tr('预热连接后再测量响应时间')],['tcp-concurrent',tr('TCP 并发连接'),tr('同时尝试多个解析地址')],['vision-preconnect',tr('节点预连接'),tr('为 VLESS 和 Trojan 的 TCP + TLS 连接提前握手，稍增流量')]].map(([k,t,s])=>`<div class="line"><div>${t}<small>${s}</small></div><button role="switch" class="switch" data-action="option" data-value="${k}" aria-label="${t}" aria-checked="${!!cfg[k]}"></button></div>`).join('')+
  `<div class="line">${tr('TUN 协议栈')}<select id="stack">${['system','gvisor','mixed'].map(s=>`<option ${cfg.tun?.stack===s?'selected':''}>${s}</option>`).join('')}</select></div></div><small>${tr('更改配置会重启内核，现有连接可能中断。')}</small></div>`;
 }
 const usageRequests=new Set(),usageFailures=new Map();
@@ -1024,6 +1047,7 @@ function render(){
  if(page==='apps'&&!runtime.protected)updateAppList();
  if(page==='chain'&&!runtime.protected)paintChainChoices();
  if($('stats'))stats();
+ if(batch)paintBatch();
  paintTun();paintPrivacy();paintUpdates();animateView();
 }
 function runtimeOptions(){
@@ -1104,11 +1128,13 @@ function paintChange(){
  const labels={service:'正在配置 TUN 服务…',privacy:'正在切换网络保护…',accelerator:'正在切换加速器优先模式…',chain:'正在应用链路…',activate:'正在切换订阅…',update:'正在更新订阅…',import:'正在导入配置…',apps:'正在应用分流设置…'};
  progress.textContent=changing?tr(labels[changing]):'';
  document.body.classList.toggle('switching',!!changing);
+ if($('tunGear'))$('tunGear').disabled=!!changing||tunBusy();
  paintPrivacy();
  if($('acceleratorMode'))$('acceleratorMode').disabled=!!changing||tunBusy();
 }
 function startChange(kind,fn){
  if(changing)return;
+ if(['activate','update','chain','privacy','apps','accelerator'].includes(kind))stopBatch();
  changing=kind;paintChange();
  void (async()=>{
   try{await fn()}catch(e){notice(tr(e.message))}
@@ -1131,36 +1157,85 @@ async function run(fn){
  }
 }
 let testGeneration=0,probeSession=new AbortController();
+function paintBatch(){
+ const button=document.querySelector('[data-action=batch]');
+ if(button)button.innerHTML=icon('speed')+tr(batch?'停止测速':page==='home'?'测速':'批量测速');
+}
+function stopBatch(){
+ if(!batch)return;
+ const previous=batch;
+ batch=null;
+ previous.controller.abort();
+ for(const [name,ms] of previous.pending)showDelay(name,ms);
+ paintBatch();
+}
 function resetTests(){
- testGeneration++;batch=0;delays.clear();
+ stopBatch();
+ testGeneration++;delays.clear();
  probeSession.abort();probeSession=new AbortController();
 }
-async function test(n,generation=testGeneration){
- if(delays.get(n)===-1||generation!==testGeneration)return;
+async function test(n){
+ if(delays.get(n)===-1)return;
+ const generation=testGeneration,signal=probeSession.signal;
  showDelay(n,-1);
  let ms=0;
  try{
-  const result=await invoke('plugin:mihomo|delay_proxy_by_name',{proxyName:n,testUrl:'https://cp.cloudflare.com/generate_204',timeout:8000,signal:probeSession.signal});
+  const result=await invoke('plugin:mihomo|delay_proxy_by_name',{proxyName:n,testUrl:'https://cp.cloudflare.com/generate_204',timeout:8000,signal});
   ms=result.delay||0;
  }catch{}
- if(generation===testGeneration)showDelay(n,ms);
+ if(!signal.aborted&&generation===testGeneration)showDelay(n,ms);
+}
+async function testPage(job,names){
+ const signal=job.controller.signal;
+ for(const n of names){
+  job.pending.set(n,delays.get(n));
+  showDelay(n,-1);
+ }
+ const response=await fetch('/api/ui/delays',{method:'POST',signal,
+  headers:{'content-type':'application/json'},body:JSON.stringify(names)});
+ if(!response.ok||!response.body)throw Error();
+ const reader=response.body.getReader(),decoder=new TextDecoder();
+ let rest='';
+ try{
+  while(batch===job){
+   const {done,value}=await reader.read();
+   if(batch!==job)return;
+   if(done)break;
+   const lines=(rest+decoder.decode(value,{stream:true})).split('\n');
+   rest=lines.pop();
+   for(const line of lines){
+    const [i,ms]=JSON.parse(line);
+    if(!Number.isInteger(i)||!job.pending.has(names[i])||!Number.isSafeInteger(ms)||ms<0)throw Error();
+    job.pending.delete(names[i]);
+    showDelay(names[i],ms);
+   }
+  }
+  if(rest||job.pending.size)throw Error();
+ }finally{reader.releaseLock()}
 }
 async function testAll(){
- if(batch)return notice(tr('正在测速'));
+ if(batch)return stopBatch();
  const todo=[...new Set(members().filter(m=>m.kind!=='unresolved'&&canLocate(m.name)).map(m=>m.name))];
  if(!todo.length)return notice(tr('没有可测速的节点'));
- const generation=testGeneration;
- let cursor=0;
- batch=todo.length;
+ const job=batch={controller:new AbortController(),pending:new Map()};
+ paintBatch();
+ let total=0;
  try{
-  await Promise.all(Array.from({length:4},async()=>{
-   while(generation===testGeneration&&cursor<todo.length)await test(todo[cursor++],generation);
-  }));
-  if(generation===testGeneration)notice(tr("已完成 {0} 个节点的测速",batch));
- }finally{if(generation===testGeneration)batch=0}
+  for(let i=0;batch===job&&i<todo.length;i+=512){
+   const names=todo.slice(i,i+512).filter(n=>delays.get(n)!==-1);
+   if(names.length)await testPage(job,names);
+   total+=names.length;
+  }
+  if(batch===job&&total)notice(tr("已完成 {0} 个节点的测速",total));
+ }catch{
+  if(batch===job){stopBatch();notice(tr('测速中断，已保留完成的结果'))}
+ }finally{if(batch===job){batch=null;paintBatch()}}
 }
 async function patch(payload){
- await send('/api/ui/settings','PATCH',payload);await refresh();notice(tr('配置已保存'));
+ if(!payload.mode)stopBatch();
+ await send('/api/ui/settings','PATCH',payload);
+ if(!payload.mode)resetTests();
+ await refresh();notice(tr('配置已保存'));
 }
 const importNotice=(message,n)=>notice(n?message+' · '+tr('已跳过 {0} 个无效或不兼容的节点',n):message);
 const profilePath=id=>'/api/profiles/'+encodeURIComponent(id);
@@ -1244,7 +1319,7 @@ async function action(a,v){
   enter(document.querySelector('.node.selected'),[{transform:'scale(.975)'},{transform:'scale(1)'}],200);if(a==='pick'&&group()?.now!==v)notice(tr('内核当前选择为 ')+group()?.now);return;
  }
  if(a==='more'){limit+=200;return renderList()}
- if(a==='restart'){await invoke('restart_core');resetTests();return refresh()}
+ if(a==='restart'){stopBatch();await invoke('restart_core');resetTests();return refresh()}
  if(a==='option'){
   const next=!cfg[v];
   document.querySelector('[data-action=option][data-value="'+v+'"]')?.setAttribute('aria-checked',String(next));
@@ -1284,7 +1359,10 @@ document.addEventListener('click',e=>{
  if(a==='repository')return void openRelease(true);
  if(a==='release')return void openRelease();
  if(a==='snooze'){updates.snoozed=true;return paintUpdates()}
- if(a==='tun'&&!tun.enable&&tun.admin===false&&!tun.service)return confirmAction(tr('TUN 服务'),tr('请在设置中安装或修复 TUN 服务'),()=>action('settings'));
+ if(a==='tunService'||(a==='tun'&&!tun.enable&&tun.admin===false&&!tun.service)){
+  if(!changing&&!tunBusy())return void run(serviceDialog);
+  return notice(tr('正在应用配置，请稍后再操作'));
+ }
  if(a==='tun'||a==='forgetTun')return void switchTun(a==='tun'&&!tun.enable);
  if(tunBusy()&&['privacy','mode','restart','saveApps','applyChain','stopChain','activate','update','ports','option','delete','import','local','proxy'].includes(a))return notice(tr('TUN 正在切换，请稍后再更改内核配置'));
  if(a==='dnsTest')return void testDns();
@@ -1331,7 +1409,7 @@ async function poll(){
    if(data.connections)renderList();
    return;
   }
-  const state=await invoke('get_runtime_state',runtimeOptions());
+  const state=await invoke('get_runtime_state',{...runtimeOptions(),sample:true});
   if(stale())return;
   if(state.core!==runtime.core||state.coreHealthy!==runtime.coreHealthy||state.protected!==runtime.protected||state.restoreError!==runtime.restoreError||state.disconnected!==runtime.disconnected)return void run(refresh);
   if(state.coreHealthy&&!state.restoreError&&!state.disconnected)$('warning').hidden=true;

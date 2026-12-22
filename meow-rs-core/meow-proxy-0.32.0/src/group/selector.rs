@@ -6,11 +6,15 @@ use meow_common::{
 };
 use parking_lot::RwLock;
 use smol_str::SmolStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub struct SelectorGroup {
     name: SmolStr,
     static_proxies: Vec<Arc<dyn Proxy>>,
+    // Only index immutable members. A concurrent selection can replace this
+    // hint, so always verify the name against this call's effective selection.
+    static_hint: AtomicUsize,
     provider_slots: Vec<ProviderSlot>,
     /// Name of the currently selected proxy; `None` means use the first.
     /// (Upstream prefers a `COMPATIBLE` member as the initial default;
@@ -25,15 +29,7 @@ pub struct SelectorGroup {
 
 impl SelectorGroup {
     pub fn new(name: &str, proxies: Vec<Arc<dyn Proxy>>) -> Self {
-        Self {
-            name: SmolStr::from(name),
-            static_proxies: proxies,
-            provider_slots: Vec::new(),
-            selected: RwLock::new(None),
-            store: None,
-            health: ProxyHealth::new(),
-            display: GroupDisplay::default(),
-        }
+        Self::new_with_providers(name, proxies, Vec::new())
     }
 
     pub fn new_with_providers(
@@ -44,6 +40,7 @@ impl SelectorGroup {
         Self {
             name: SmolStr::from(name),
             static_proxies: proxies,
+            static_hint: AtomicUsize::new(0),
             provider_slots: slots,
             selected: RwLock::new(None),
             store: None,
@@ -117,16 +114,16 @@ impl SelectorGroup {
     /// first proxy if `selected` is unset or names something no longer present.
     pub fn selected_proxy(&self) -> Option<Arc<dyn Proxy>> {
         let sel: Option<SmolStr> = self.effective_selection();
-        let mut first_any: Option<Arc<dyn Proxy>> = None;
         if let Some(name) = sel {
-            for p in &self.static_proxies {
-                if first_any.is_none() {
-                    first_any = Some(Arc::clone(p));
-                }
-                if p.name() == name {
-                    return Some(Arc::clone(p));
-                }
+            let hint = self.static_hint.load(Ordering::Relaxed);
+            if let Some(p) = self.static_proxies.get(hint).filter(|p| p.name() == name) {
+                return Some(Arc::clone(p));
             }
+            if let Some(index) = self.static_proxies.iter().position(|p| p.name() == name) {
+                self.static_hint.store(index, Ordering::Relaxed);
+                return Some(Arc::clone(&self.static_proxies[index]));
+            }
+            let mut first_any = self.static_proxies.first().cloned();
             for slot in &self.provider_slots {
                 let guard = slot.read();
                 for p in guard.iter() {
@@ -298,7 +295,7 @@ impl ProxySelection for SelectorGroup {
         if self.select(name) {
             #[cfg(feature = "vless-vision")]
             if let Some(proxy) = self.selected_proxy().filter(|p| p.name() == name) {
-                crate::vless_adapter::prepare_selected(proxy.as_ref()).await;
+                crate::preconnect::prepare_selected(proxy.as_ref()).await;
             }
             Ok(())
         } else {
@@ -334,6 +331,25 @@ mod tests {
     use crate::group::test_support::MockProxy;
     use meow_common::Metadata;
 
+    // Manual microbenchmark. Run in release mode with --ignored --nocapture.
+    #[test]
+    #[ignore]
+    fn selector_lookup_large() {
+        let members = (0..3000)
+            .map(|i| MockProxy::new(&format!("node-{i}")) as Arc<dyn Proxy>)
+            .collect();
+        let group = SelectorGroup::new("test", members);
+        for index in [0, 1499, 2999] {
+            assert!(group.select(&format!("node-{index}")));
+            std::hint::black_box(group.selected_proxy().unwrap());
+            let started = std::time::Instant::now();
+            for _ in 0..100_000 {
+                std::hint::black_box(group.selected_proxy().unwrap());
+            }
+            eprintln!("index {index}, 100000 lookups: {:?}", started.elapsed());
+        }
+    }
+
     /// `member_proxies()` must cover provider-slot members (issue #543
     /// item 1) and list them in `proxy_names()` order.
     #[test]
@@ -355,6 +371,35 @@ mod tests {
             .collect();
         assert_eq!(names, g.proxy_names());
         assert_eq!(names, vec!["a", "b", "p1", "p2"]);
+    }
+
+    #[test]
+    fn cached_selection_tracks_forced_picks_and_live_provider_replacements() {
+        let first = MockProxy::new("shared") as Arc<dyn Proxy>;
+        let dynamic = MockProxy::new("dynamic") as Arc<dyn Proxy>;
+        let slot: ProviderSlot = Arc::new(RwLock::new(vec![dynamic.clone()]));
+        let group = SelectorGroup::new_with_providers(
+            "sel",
+            vec![
+                MockProxy::new("default"),
+                first.clone(),
+                MockProxy::new("shared"),
+            ],
+            vec![slot.clone()],
+        );
+        assert!(group.select("shared"));
+        for _ in 0..2 {
+            assert!(Arc::ptr_eq(&group.selected_proxy().unwrap(), &first));
+        }
+        group.force_set(Some("dynamic"));
+        assert!(Arc::ptr_eq(&group.selected_proxy().unwrap(), &dynamic));
+        let replacement = MockProxy::new("dynamic") as Arc<dyn Proxy>;
+        *slot.write() = vec![replacement.clone()];
+        assert!(Arc::ptr_eq(&group.selected_proxy().unwrap(), &replacement));
+        slot.write().clear();
+        assert_eq!(group.selected_proxy().unwrap().name(), "default");
+        assert!(group.select("shared"));
+        assert!(Arc::ptr_eq(&group.selected_proxy().unwrap(), &first));
     }
 
     #[test]

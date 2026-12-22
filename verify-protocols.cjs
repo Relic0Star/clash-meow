@@ -13,7 +13,14 @@ async function stop(p){if(p&&p.exitCode===null){const done=once(p,'exit');p.kill
  const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'meow-formats-'));
  let remote='',visits=0,app,peer,owned=false,browser;
  const dest=http.createServer((_,res)=>{visits++;res.writeHead(204);res.end()});
- const source=http.createServer((_,res)=>res.end(remote));
+ let compressed=false;
+ const source=http.createServer((req,res)=>{
+  if(!compressed)return res.end(remote);
+  if(!req.headers['accept-encoding']?.includes('gzip'))return res.writeHead(406).end();
+  res.setHeader('Content-Encoding','gzip');
+  const data=require('node:zlib').gzipSync(remote);
+  res.end(compressed==='broken'?data.subarray(0,-5):data);
+ });
  const target=await listen(dest),url='http://127.0.0.1:'+await listen(source)+'/sub';
  const mixed=await free(),ctl=await free(),apiPort=await free(),ss=await free(),edge=await free();
  const origin='http://127.0.0.1:'+apiPort,endpoint='http://127.0.0.1:'+target+'/test';
@@ -109,6 +116,41 @@ async function stop(p){if(p&&p.exitCode===null){const done=once(p,'exit');p.kill
   const extra=await add({content:extras.join('\n')});assert.equal(extra.skipped,0);
   await activate(extra.id.id);await check(['Plugin','SS2022','ws','h2','httpupgrade','Pinned']);
   console.log('PASS built-in SS plugin, SS2022, VLESS WS/H2/HTTPUpgrade and pinned Hysteria2 loaded and selected');
+  const advanced=[
+   'trusttunnel://user:p%40ss@127.0.0.1:443?sni=tt.invalid&alpn=h2#TrustH2',
+   'trusttunnel://user:p%40ss@127.0.0.1:443?quic=1&sni=tt.invalid&alpn=h3&udp=true#TrustH3',
+   'snell://test%3Akey@127.0.0.1:1234?version=3#Snell3',
+   'snell://test@127.0.0.1:1234?version=v6#Snell6',
+   'wireguard://'+b64(crypto.randomBytes(32))+'@127.0.0.1:51820?publickey='+b64(crypto.randomBytes(32))+'&address=10.7.0.2%2F32%2Cfd00%3A%3A2%2F128&reserved=1,2,3&keepalive=25#Tunnel',
+   'hy2://test@127.0.0.1:443,5000-5100?hopInterval=15s#Hopping',
+   'vless://'+id+'@127.0.0.1:443?type=xhttp&security=tls&host=test.invalid&mode=stream-one&path=%2Ftest#XHTTP',
+   'socks5s://'+b64('test:password')+'@127.0.0.1:1080#SOCKS-TLS',
+   'socks5h://127.0.0.1:'+edge+'#SocksAlias',
+   'shadowsocks://'+b64('aes-256-gcm:test:only')+'@127.0.0.1:'+ss+'#SSAlias',
+   'trusttunnel://user:pass@127.0.0.1?quic=1&alpn=h2','hy2://test@127.0.0.1:8-4'
+  ];
+  const extraNames=['TrustH2','TrustH3','Snell3','Snell6','Tunnel','Hopping','XHTTP','SOCKS-TLS','SocksAlias','SSAlias'];
+  remote=JSON.stringify(advanced);
+  const array=await add({url});assert.equal(array.skipped,2);
+  await activate(array.id.id);await check(extraNames);
+  compressed=true;
+  remote='# fixture: share links\n'+b64(advanced.join('\n'));
+  const arrayRefresh=await api('profiles/'+array.id.id+'/update','POST',{});
+  assert.equal(arrayRefresh.skipped,2);assert.equal(arrayRefresh.reloaded,false);
+  compressed='broken';
+  const previous=fs.readFileSync(config,'utf8');
+  remote=lines[2];
+  await assert.rejects(api('profiles/'+array.id.id+'/update','POST',{}),/502/);
+  assert.equal(fs.readFileSync(config,'utf8'),previous);
+  compressed=false;
+  console.log('PASS compressed subscription refresh and rollback on truncated gzip');
+  await api('core/reload','POST');await check(extraNames);
+  for(const name of ['SocksAlias','SSAlias']){
+    await select(name);const before=visits;
+    const sample=await api('core/proxies/'+name+'/delay?timeout=3500&url='+encodeURIComponent(endpoint));
+    assert(Number.isFinite(sample.delay)&&visits>before);
+  }
+  console.log('PASS TrustTunnel H2/H3, Snell, WireGuard, Hy2 ports, XHTTP, SOCKS TLS and aliases after array import, Base64 refresh and restart');
   const inline=await add({content:'\uFEFF'+raw});assert.equal(inline.skipped,3);
   await api('profiles/save','POST',{uid:inline.id.id,file_data:b64(lines[2])});
   await activate(inline.id.id);await check(['HTTP']);

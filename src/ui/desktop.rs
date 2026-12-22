@@ -522,7 +522,10 @@ impl DesktopApp {
     fn card(ui: &mut egui::Ui, title: &str, value: &str, accent: egui::Color32) {
         egui::Frame::none()
             .fill(PANEL)
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 67, 96)))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgb(45, 67, 96),
+            ))
             .rounding(egui::Rounding::same(10.0))
             .inner_margin(egui::Margin::symmetric(16.0, 14.0))
             .show(ui, |ui| {
@@ -888,7 +891,10 @@ impl eframe::App for DesktopApp {
             .frame(
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(18, 29, 47))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 67, 96)))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgb(45, 67, 96),
+                    ))
                     .inner_margin(egui::Margin::symmetric(22.0, 13.0)),
             )
             .show(ctx, |ui| {

@@ -118,9 +118,10 @@
     get_embedded_server_port: async () => Number(location.port)||9090,
     get_app_dir: async () => API,
     get_system_hostname: async () => location.hostname || 'localhost',
-    get_runtime_state: async ({overview=false,logs=false,since}={}) => {
+    get_runtime_state: async ({overview=false,logs=false,since,sample=false}={}) => {
       const query = new URLSearchParams();
       if (overview) query.set('overview','true');
+      if (overview && sample) query.set('sample','true');
       if (logs) {
         query.set('logs','true');
         if (since != null) query.set('since',String(since));

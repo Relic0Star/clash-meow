@@ -225,11 +225,11 @@ async fn connect() -> Result<(NamedPipeClient, u32), ApiError> {
     }
     Err((StatusCode::SERVICE_UNAVAILABLE, MISSING.into()))
 }
-pub(super) async fn begin(
-    state: &AppState,
+fn prepare_start(
+    path: &std::path::Path,
     mut config: crate::config::Config,
     protection: Option<Protection>,
-) -> Result<(), ApiError> {
+) -> Result<Vec<u8>, ApiError> {
     let processes = if protection.is_some() {
         config.proxies = None;
         config.proxy_groups = None;
@@ -242,13 +242,9 @@ pub(super) async fn begin(
         config.allow_lan = false;
         false
     } else {
-        let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
-        let routing =
-            crate::app_routing::Routing::load(&state.config_path).map_err(internal_error)?;
-        let yaml =
-            crate::app_routing::runtime_yaml(config, &chain, &routing).map_err(internal_error)?;
-        config = serde_yaml::from_str(&yaml).map_err(internal_error)?;
-        yaml.starts_with("find-process-mode: always")
+        let chain = crate::proxy_chain::Chain::load(path).map_err(internal_error)?;
+        let routing = crate::app_routing::Routing::load(path).map_err(internal_error)?;
+        crate::app_routing::apply_runtime(&mut config, &chain, &routing).map_err(internal_error)?
     };
     config.secret = None;
     config.external_controller = None;
@@ -262,6 +258,18 @@ pub(super) async fn begin(
     if data.len() > PROFILE_BODY_LIMIT {
         return Err((StatusCode::BAD_REQUEST, UNSUPPORTED.into()));
     }
+    Ok(data)
+}
+
+pub(super) async fn begin(
+    state: &AppState,
+    config: crate::config::Config,
+    protection: Option<Protection>,
+) -> Result<(), ApiError> {
+    let path = state.config_path.clone();
+    let data = tokio::task::spawn_blocking(move || prepare_start(&path, config, protection))
+        .await
+        .map_err(internal_error)??;
     // Finish all local validation before taking down a working listener.
     if state.meow.lock().await.managed() {
         state

@@ -97,6 +97,29 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    // A compatible profile already has normalized, serialized YAML ready for
+    // disk. Reuse it only if no runtime-only override would change that file.
+    pub(super) async fn from_saved(
+        state: &AppState,
+        config: &Config,
+        yaml: &str,
+        chain: &Chain,
+        routing: Routing,
+    ) -> Result<Option<Self>, ApiError> {
+        if !local_controller(config) {
+            return Ok(None);
+        }
+        let live = live_tun(state).await?;
+        if !live.enable
+            && config.tun.as_ref().is_some_and(|tun| !tun.enable)
+            && !chain.enabled
+            && !routing.needs_rules(&config.mode)
+        {
+            return Ok(Self::from_yaml(yaml, false));
+        }
+        Self::encode(config.clone(), chain, routing, live).await
+    }
+
     pub(super) async fn new(
         state: &AppState,
         config: Config,
@@ -116,16 +139,32 @@ impl Prepared {
             return Ok(None);
         }
         let live = live_tun(state).await?;
+        Self::encode(config, chain, routing, live).await
+    }
+
+    async fn encode(
+        config: Config,
+        chain: &Chain,
+        routing: Routing,
+        live: LiveTun,
+    ) -> Result<Option<Self>, ApiError> {
         let tun = live.enable;
         let selection = chain.clone();
-        let payload = tokio::task::spawn_blocking(move || {
-            runtime_yaml(config, &selection, &routing, live).map(|yaml| STANDARD.encode(yaml))
+        tokio::task::spawn_blocking(move || {
+            runtime_yaml(config, &selection, &routing, live).map(|yaml| Self::from_yaml(&yaml, tun))
         })
         .await
         .map_err(internal_error)?
-        .map_err(internal_error)?;
+        .map_err(internal_error)
+    }
+
+    fn from_yaml(yaml: &str, tun: bool) -> Option<Self> {
         // Leave room for the JSON envelope under the controller's body limit.
-        Ok((payload.len() + 64 < 2 * 1024 * 1024).then_some(Self { payload, tun }))
+        let bytes = base64::encoded_len(yaml.len(), true)?;
+        (bytes + 64 < 2 * 1024 * 1024).then(|| Self {
+            payload: STANDARD.encode(yaml),
+            tun,
+        })
     }
 
     pub(super) async fn apply(
@@ -204,6 +243,43 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn tun_status_retries_when_old_controller_replies_after_switch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            external_controller: Some(socket.local_addr().unwrap().to_string()),
+            ..Default::default()
+        };
+        let state =
+            ApiServer::new("127.0.0.1", 0, config, dir.path().join("config.yaml"), "").app_state();
+        *state.meow.lock().await = MeowCore::with_test_controller();
+        let progress = state.tun.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let router = Router::new().route(
+            "/configs",
+            get(move || {
+                let stale = count.fetch_add(1, Ordering::Relaxed) == 0;
+                if stale {
+                    progress.begin(true);
+                    progress.finish(None);
+                }
+                async move { Json(serde_json::json!({"tun":{"enable":!stale}})) }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let status = tokio::time::timeout(Duration::from_secs(2), tun_status(State(state)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status["enable"], true);
+        assert!(status["pending"].is_null());
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn failed_mode_changes_restore_live_memory_and_disk() {
         use serde_json::{json, Value};
@@ -362,6 +438,18 @@ mod tests {
             assert_eq!(response["enable"], true);
             entered.notified().await;
             // Pending driver work cannot block page reads or accept duplicate mutations.
+            {
+                let _busy_core = state.meow.lock().await;
+                let pending = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    tun_status(State(state.clone())),
+                )
+                .await
+                .expect("pending status should not wait for the process lock")
+                .unwrap();
+                assert_eq!(pending["enable"], true);
+                assert_eq!(pending["pending"], false);
+            }
             let _ = get_proxy_chain(State(state.clone())).await.unwrap();
             assert_eq!(
                 toggle_tun(

@@ -113,6 +113,7 @@ pub struct MeowCore {
     lease: Option<crate::api::service::Lease>,
     // Never reuse a socket across different child processes, even at the same address.
     controller: Option<reqwest::Client>,
+    pub(crate) overview: Arc<crate::api::OverviewSample>,
     runtime_file: Option<crate::app_routing::RuntimeFile>,
     last_error: Option<String>,
     logs: Arc<Mutex<LogBuffer>>,
@@ -127,6 +128,7 @@ impl MeowCore {
             #[cfg(windows)]
             lease: None,
             controller: None,
+            overview: Default::default(),
             runtime_file: None,
             last_error: None,
             logs: Arc::new(Mutex::new(LogBuffer::default())),
@@ -151,6 +153,7 @@ impl MeowCore {
                 .build()?,
         );
         self.lease = Some(lease);
+        self.overview = Default::default();
         self.last_error = None;
         self.state = Status::Running;
         Ok(())
@@ -261,6 +264,7 @@ impl MeowCore {
         self.path = Some(path);
         self.child = Some(child);
         self.controller = Some(controller);
+        self.overview = Default::default();
         self.runtime_file = runtime_file;
         self.last_error = None;
         self.state = Status::Running;

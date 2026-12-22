@@ -1,8 +1,11 @@
-//! One unused, fully handshaken outer transport per active Vision adapter.
-//! No VLESS header, destination or payload is sent until a real dial takes it.
+//! A single unused TLS session per active adapter. A background handshake
+//! never sends proxy credentials, destination details or user data.
+use crate::{dialer::TcpDialer, transport_chain::TransportChain};
 use futures::FutureExt;
+use meow_common::{AdapterType, ConnType, Metadata, ProxyAdapter};
 use meow_transport::Stream;
 use parking_lot::Mutex;
+use smol_str::SmolStr;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{
     io::AsyncReadExt,
@@ -10,6 +13,66 @@ use tokio::{
     task::JoinHandle,
     time::{sleep_until, Instant},
 };
+
+// Keep the original key so existing opt-outs also apply to new adapters.
+pub(super) static PRECONNECT_ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    !matches!(
+        std::env::var("MEOW_VISION_PRECONNECT").as_deref(),
+        Ok("0" | "off" | "false")
+    )
+});
+
+tokio::task_local! {
+    static PREPARE_ONLY: ();
+}
+
+pub(super) fn selection_only(metadata: &Metadata) -> bool {
+    metadata.dst_port == 0 && PREPARE_ONLY.try_with(|_| ()).is_ok()
+}
+
+// Enter via WrappedProxy so a manual pick observes per-node socket policy.
+pub(super) async fn prepare_selected(proxy: &dyn ProxyAdapter) {
+    let supported = match proxy.adapter_type() {
+        AdapterType::Vless => true,
+        #[cfg(feature = "trojan")]
+        AdapterType::Trojan => true,
+        _ => false,
+    };
+    if !supported
+        || proxy.has_configured_dialer()
+        || !*PRECONNECT_ENABLED
+        || tokio::runtime::Handle::try_current().is_err()
+    {
+        return;
+    }
+    let metadata = Metadata::default();
+    let _ = PREPARE_ONLY.scope((), proxy.dial_tcp(&metadata)).await;
+}
+
+pub(super) fn eligible(
+    metadata: &Metadata,
+    transport: &TransportChain,
+    dialer: &dyn TcpDialer,
+) -> bool {
+    use meow_common::socket_protect as socket;
+    // Inner also covers a relay's first hop, which may be user-classed.
+    if metadata.is_internal()
+        || metadata.conn_type == ConnType::Inner
+        || !*PRECONNECT_ENABLED
+        || dialer.is_proxy()
+        || !transport.is_single_tls()
+    {
+        return false;
+    }
+    let opts = meow_common::dialer_opts();
+    let fence = socket::resolution_fence();
+    !opts.needs_socket2()
+        && opts.ip_version == meow_common::IpVersion::Dual
+        && !socket::in_dns_via_proxy_dial()
+        && !fence.in_host_resolver
+        && !fence.in_proxy_server_resolution
+        && socket::resolution_family().is_none()
+}
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(3);
 const IDLE_LIMIT: Duration = Duration::from_secs(4);
@@ -63,7 +126,24 @@ impl Slot {
         Some(ready.stream)
     }
 
-    pub(super) fn prepare(&self, dial: impl Future<Output = Option<Outer>> + Send + 'static) {
+    pub(super) fn prepare_tls(
+        &self,
+        server: &SmolStr,
+        port: u16,
+        transport: &Arc<TransportChain>,
+        dialer: &Arc<dyn TcpDialer>,
+    ) {
+        let server = server.clone();
+        let transport = Arc::clone(transport);
+        let dialer = Arc::clone(dialer);
+        self.prepare(async move {
+            let raw = dialer.dial(&server, port, false).await.ok()?;
+            let mut stream = transport.connect(raw).await.ok()?;
+            meow_transport::supports_raw_passthrough(&mut *stream).then_some(stream)
+        });
+    }
+
+    fn prepare(&self, dial: impl Future<Output = Option<Outer>> + Send + 'static) {
         let mut slot = self.0.lock();
         if slot.as_ref().is_some_and(|job| !job.task.is_finished()) {
             return;

@@ -358,15 +358,21 @@ pub fn prepare_profile(config: &mut Config) -> Result<usize, String> {
             && config.rules.as_ref().is_none_or(Vec::is_empty)
             && config.proxy_providers.is_none();
         for node in &mut *nodes {
-            let kind = node.proxy_type.to_ascii_lowercase();
+            let mut kind = std::mem::take(&mut node.proxy_type);
+            kind.make_ascii_lowercase();
             node.proxy_type = match kind.as_str() {
                 "hy2" => "hysteria2".into(),
+                "wg" => "wireguard".into(),
                 "shadowsocks" => "ss".into(),
                 "https" => {
                     node.details.insert("tls".into(), true.into());
                     "http".into()
                 }
-                "socks" => "socks5".into(),
+                "socks" | "socks5h" => "socks5".into(),
+                "socks5s" => {
+                    node.details.insert("tls".into(), true.into());
+                    "socks5".into()
+                }
                 _ => kind,
             };
             for key in ["password", "username", "psk"] {
@@ -396,6 +402,7 @@ pub fn prepare_profile(config: &mut Config) -> Result<usize, String> {
                         | "snell"
                         | "wireguard"
                         | "masque"
+                        | "trusttunnel"
                 )
             });
             skipped = before - nodes.len();

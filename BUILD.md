@@ -42,6 +42,16 @@ node verify-app-routing.cjs
 
 ## 性能回归
 
+完成内核编译后，可在项目根目录用以下命令复测 3,000 个静态节点的策略组选取开销。测试分别选中首项、中间项和末项，预热后重复读取 10 万次。计时只覆盖组内查找，不含网络连接。
+
+```powershell
+cargo test --manifest-path meow-rs-core/meow-proxy-0.32.0/Cargo.toml --target-dir target/meow-core --release --locked --target x86_64-pc-windows-msvc --lib selector_lookup_large -- --ignored --nocapture
+```
+
+从 `0.32.0-clash.6` 起，构建脚本额外启用 `trusttunnel-h3`，同时提供 TrustTunnel HTTP/2 和 HTTP/3。使用 `-Test` 会运行两种传输的协议测试和本地 HTTP/2 集成测试。运行 `node verify-protocols.cjs clash-meow-windows-x64 --ui` 可复测链接导入、压缩订阅、异常回滚、节点选择与本地转发。
+
+普通权限 TUN 服务会校验安装包中的内核。重新构建并测试可信内核后，用 `Get-FileHash .\release-windows\meow.exe -Algorithm SHA256` 核对 `src/api/service/windows.rs` 中的 `KERNEL`，在打包管理器前同步校验值。升级已有服务时请在安装程序中勾选「安装 TUN 服务」，或关闭 TUN 和网络保护后点击「概览 → TUN 模式」旁的齿轮，选择「修复服务」。
+
 在有 Explorer 的 Windows 桌面上使用 PowerShell 7.4 或更高版本运行 `.\verify-webview.ps1 -Directory <解压目录>`。脚本在临时目录使用独立的管理端口、WebView2 数据目录和回环连接，检查最小化、快速重开、多次关窗后进程释放、同一条 CONNECT 连接持续收发及托盘退出。测试不启用系统代理或 TUN。
 
 默认编译 WebView2 桌面界面。旧版 egui 源码保留在 `legacy-desktop` 可选功能中，可通过 `cargo check --locked --features legacy-desktop` 检查。
@@ -49,11 +59,14 @@ node verify-app-routing.cjs
 在已安装 Playwright 和 Edge 的 Windows 环境中，运行下面的命令。使用 `--large` 将并发回环连接数从 48 增至 240。
 
 ```powershell
-node verify-performance.cjs clash-meow-windows-x64 --check --snapshot --large --resources --compact --retained
+node verify-performance.cjs clash-meow-windows-x64 --check --snapshot --large --resources --long --compact --retained
+node verify-performance.cjs clash-meow-windows-x64 --check --snapshot --large --resources --long --compact --retained --fresh
 node verify-ui-load.cjs clash-meow-windows-x64
 ```
 
-性能脚本会启动独立的管理器、Meow 和无窗口 Edge，使用临时目录、动态端口、180 个模拟节点、3,000 条域名规则以及 48 条本机回环连接。它不会启用系统代理或 TUN。对比旧版时，传入旧版解压目录并去掉 `--check` 和 `--snapshot`，避免检查旧版没有的接口。
+性能脚本会启动独立的管理器、Meow 和无窗口 Edge，使用临时目录、动态端口、180 个模拟节点和 3,000 条域名规则。它不会启用系统代理或 TUN。对比旧版时，传入旧版解压目录并去掉旧版不支持的接口检查参数。
+
+前两条命令分别测试连续刷新概览和每次直查内核的开销。`--long` 连续刷新 1,000 次，采集管理器与内核的 CPU 时间。正常界面的刷新周期为 2.5 秒，自动刷新只会复用 50 毫秒内的流量计数。手动刷新、连接列表和网络保护期间的查询始终直查内核。
 
 - 每个页面连续采样 15 轮轮询。输出包含每轮请求数、管理器到 WebView 的平均响应正文大小和轮询耗时中位数。实际使用时的刷新周期仍为 2.5 秒。
 - 批量测速使用固定响应，仅测量界面更新开销。真实网络延迟和代理吞吐量不在该测试范围内。
@@ -82,9 +95,17 @@ node verify-ui-load.cjs clash-meow-windows-x64
 
 首页只读取累计上传、下载和活动连接数。连接页以连接 ID 序列判断是否需要重传列表，流量变化仍会返回最新总量。内核不支持简要统计时，管理器回退到 `/connections`。本地控制连接池与单次内核进程绑定，停止和重启时一同丢弃。
 
-## Vision 预连接
+## 批量测速
 
-设置项 `vision-preconnect` 默认开启，管理器通过子进程的 `MEOW_VISION_PRECONNECT` 传递开关。每个活跃节点最多准备一条连接，进程最多四条。从 `0.32.0-clash.3` 起，手动选中符合条件的 VLESS Vision 节点或成功建立普通 TCP 连接后，内核会在后台准备一次外层握手。握手限时 3 秒，就绪后最多保留 4 秒，过期即释放。仅在实际请求到达后才写入目标和业务数据。内部测速、UDP、代理链、启用多路复用或自定义套接字策略的连接不使用该预连接。
+在 Windows 上运行 `node verify-batch.cjs <新版解压目录> <0.1.21 解压目录>`，需要 Playwright 与 Edge。旧版目录可省略。脚本让 48 个本地 HTTP 节点各等待 90 毫秒后拒绝 CONNECT，运行三轮并比较整批完成时间，另测中途取消和请求校验。加上 `--live` 会额外向 Cloudflare 的 HTTPS 测速地址建立两条连接，验证失败节点不影响成功结果。测试不会读取用户订阅。
+
+管理器按每批最多 512 个名称接收请求，同时最多发起 8 个批量探测，以换行分隔的 JSON 逐条返回序号和延迟。单节点测速和安全页优选分别保留原有路径。批量测速使用原有的 HTTPS 目标与 8 秒超时，缩短的是排队等待。
+
+## 节点预连接
+
+设置项 `vision-preconnect` 默认开启，管理器通过子进程的 `MEOW_VISION_PRECONNECT` 传递开关。每个活跃节点最多准备一条连接，进程最多四条。从 `0.32.0-clash.7` 起，预连接覆盖 VLESS（含 Vision）和 Trojan 的单层 TLS 传输。手动选中符合条件的节点或成功建立普通 TCP 连接后，内核会在后台准备一次外层握手。握手限时 3 秒，就绪后最多保留 4 秒，过期即释放。仅在实际请求到达后才写入目标和业务数据。内部测速、UDP、代理链、启用多路复用或自定义套接字策略的连接不使用该预连接。
+
+可运行 `node verify-preconnect.cjs clash-meow-windows-x64 <旧版目录>` 与 0.1.20 对照，省略旧版目录则只对比开关状态。脚本用 OpenSSL 生成临时证书，只在回环地址上运行。TLS 首次握手额外等待 60 毫秒，HTTP 响应等待 20 毫秒。每种协议记录 9 次独立 HTTP CONNECT 请求的响应时间中位数，检查测速独立建连、请求前未发送代理头和备用连接关闭后的回退。该测试衡量握手等待，不能推算公网线路延迟。
 
 ## 链式代理
 

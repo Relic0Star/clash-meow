@@ -48,11 +48,21 @@ async function freePort(){
   p=await browser.newPage({viewport:{width:1100,height:720},reducedMotion:'reduce'});
   p.setDefaultTimeout(30000);
   const errors=[];p.on('pageerror',e=>errors.push(e.message));
-  await p.addInitScript(()=>{
+  await p.addInitScript(fresh=>{
    const orig=window.setInterval;
    window.setInterval=(fn,t,...args)=>{if(t===2500){window.tick=fn;return 0}return orig(fn,t,...args)};
    const realFetch=window.fetch;
    window.fetch=(url,opts)=>{
+      // Exercise unshared controller reads with the same page and workload.
+      if(fresh&&typeof url==='string'&&url.includes('/api/ui/runtime?')){
+        const request=new URL(url,location.href);
+        request.searchParams.delete('sample');
+        url=request.href;
+      }
+    if(String(url).endsWith('/api/ui/delays')){
+     const body=JSON.parse(opts.body).map((_,i)=>JSON.stringify([i,42])+'\n').reverse().join('');
+     return Promise.resolve(new Response(body));
+    }
     if(String(url).includes('/delay?'))return Promise.resolve(Response.json({delay:42}));
     if(String(url).endsWith('/api/updates/check')){
      const current=document.querySelector('meta[name="clash-meow-version"]').content;
@@ -61,7 +71,7 @@ async function freePort(){
     return realFetch(url,opts);
    };
    performance.setResourceTimingBufferSize(2000);
-  });
+  },process.argv.includes('--fresh'));
   const wait=()=>p.waitForSelector('body:not(.pending)',{state:'attached'});
   const go=async a=>{await p.locator('[data-action="'+a+'"]:visible').first().click();await wait()};
   await p.goto(origin);await wait();await p.waitForSelector('#stats');

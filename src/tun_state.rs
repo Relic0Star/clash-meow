@@ -13,6 +13,8 @@ struct Preference {
 
 #[derive(Default, Clone, Serialize)]
 pub struct Progress {
+    #[serde(skip)]
+    pub revision: u64,
     pub saved: bool,
     pub pending: Option<bool>,
     pub error: Option<String>,
@@ -54,12 +56,14 @@ impl TunState {
 
     pub fn begin(&self, enable: bool) {
         let mut p = self.progress.lock().unwrap();
+        p.revision = p.revision.wrapping_add(1);
         p.pending = Some(enable);
         p.error = None;
     }
 
     pub fn finish(&self, error: Option<String>) {
         let mut p = self.progress.lock().unwrap();
+        p.revision = p.revision.wrapping_add(1);
         p.pending = None;
         p.error = error;
     }

@@ -38,7 +38,12 @@ fn payload(mut text: String) -> Result<String, ApiError> {
     if text.starts_with('\u{feff}') {
         text.remove(0);
     }
-    if !text.contains(':') && !text.trim_start().starts_with('#') {
+    if !text.contains(':')
+        || (text.trim_start().starts_with('#') && lines(&text).all(|s| !s.contains(':')))
+    {
+        if text.contains('#') {
+            text = lines(&text).collect();
+        }
         text.retain(|c| !c.is_ascii_whitespace());
         text = base64_text(&text).ok_or_else(invalid)?;
         if text.starts_with('\u{feff}') {
@@ -63,23 +68,44 @@ fn uri(line: &str) -> bool {
     })
 }
 
+#[derive(Debug)]
+pub(super) struct Normalized {
+    pub text: String,
+    pub skipped: usize,
+    pub proxies: Option<Vec<ProxyConfig>>,
+}
+
 // Do not extract incidental URIs from a broken YAML document or login page.
-pub(super) fn normalize(text: String) -> Result<(String, usize), ApiError> {
+pub(super) fn normalize(text: String) -> Result<Normalized, ApiError> {
     let text = payload(text)?;
     let first = lines(&text).next().unwrap_or_default();
     if first.starts_with("- ") || first.starts_with('[') {
-        let proxies: Vec<ProxyConfig> = serde_yaml::from_str(&text).map_err(|_| invalid())?;
+        let proxies = match serde_yaml::from_str::<Vec<ProxyConfig>>(&text) {
+            Ok(nodes) => nodes,
+            Err(_) => {
+                let list: Vec<String> = serde_yaml::from_str(&text).map_err(|_| invalid())?;
+                return parse_lines(list.iter().map(|s| s.trim()));
+            }
+        };
         if proxies.is_empty() || proxies.len() > LIMIT {
             return Err(invalid());
         }
         return encode(proxies, 0);
     }
     if !uri(first) {
-        return Ok((text, 0));
+        return Ok(Normalized {
+            text,
+            skipped: 0,
+            proxies: None,
+        });
     }
+    parse_lines(lines(&text))
+}
+
+fn parse_lines<'a>(entries: impl Iterator<Item = &'a str>) -> Result<Normalized, ApiError> {
     let mut proxies = Vec::new();
     let mut skipped = 0;
-    for line in lines(&text) {
+    for line in entries {
         if !uri(line) || proxies.len() + skipped >= LIMIT {
             return Err(invalid());
         }
@@ -95,16 +121,20 @@ pub(super) fn normalize(text: String) -> Result<(String, usize), ApiError> {
     encode(proxies, skipped)
 }
 
-fn encode(proxies: Vec<ProxyConfig>, skipped: usize) -> Result<(String, usize), ApiError> {
+fn encode(proxies: Vec<ProxyConfig>, skipped: usize) -> Result<Normalized, ApiError> {
     #[derive(serde::Serialize)]
-    struct List {
-        proxies: Vec<ProxyConfig>,
+    struct List<'a> {
+        proxies: &'a [ProxyConfig],
     }
-    let yaml = serde_yaml::to_string(&List { proxies }).map_err(|_| invalid())?;
+    let yaml = serde_yaml::to_string(&List { proxies: &proxies }).map_err(|_| invalid())?;
     if yaml.len() > PROFILE_BODY_LIMIT {
         return Err(invalid());
     }
-    Ok((yaml, skipped))
+    Ok(Normalized {
+        text: yaml,
+        skipped,
+        proxies: Some(proxies),
+    })
 }
 
 fn decoded(s: &str) -> Option<String> {
@@ -128,7 +158,15 @@ fn query(s: &str) -> Option<Params> {
     let mut params = Params::new();
     for item in s.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = item.split_once('=').unwrap_or((item, ""));
-        let key = decoded(k)?.to_ascii_lowercase();
+        let mut key = decoded(k)?;
+        key.make_ascii_lowercase();
+        let key = match key.as_str() {
+            "publickey" => "public-key".into(),
+            "presharedkey" | "pre-sharedkey" => "pre-shared-key".into(),
+            "keepalive" | "persistentkeepalive" => "persistent-keepalive".into(),
+            "hopinterval" => "hop-interval".into(),
+            _ => key,
+        };
         let v = decoded(v)?;
         if !v.is_empty() && params.insert(key, v).is_some() {
             return None;
@@ -159,7 +197,7 @@ fn node(kind: &str, name: String, host: &str, port: u16) -> Option<ProxyConfig> 
         ("server".into(), json!(server)),
         ("port".into(), json!(port)),
     ]);
-    if !matches!(kind, "http" | "socks5") {
+    if !matches!(kind, "http" | "socks5" | "snell" | "trusttunnel") {
         details.insert("udp".into(), json!(true));
     }
     Some(ProxyConfig {
@@ -212,11 +250,15 @@ fn transport(
             }
             "h2-opts"
         }
-        "httpupgrade" if vless => {
+        "httpupgrade" | "xhttp" if vless => {
             if !host.is_empty() {
                 options["host"] = json!(host);
             }
-            "http-upgrade-opts"
+            if net == "xhttp" {
+                "xhttp-opts"
+            } else {
+                "http-upgrade-opts"
+            }
         }
         _ => return None,
     };
@@ -379,6 +421,94 @@ fn ss(auth: &str, fields: &mut Fields, plugin: &str) -> Option<()> {
     Some(())
 }
 
+fn wg_key(value: &str) -> Option<Value> {
+    let bytes = decode64(value)?;
+    (bytes.len() == 32 && bytes.iter().any(|b| *b != 0)).then(|| json!(STANDARD.encode(bytes)))
+}
+
+fn wireguard(auth: &str, fields: &mut Fields, params: &Params) -> Option<()> {
+    fields.insert("private-key".into(), wg_key(auth)?);
+    fields.insert("public-key".into(), wg_key(params.get("public-key")?)?);
+    if let Some(key) = params.get("pre-shared-key") {
+        fields.insert("pre-shared-key".into(), wg_key(key)?);
+    }
+    for key in ["address", "ip", "ipv6"] {
+        let Some(list) = params.get(key) else {
+            continue;
+        };
+        for entry in list.split(',').map(str::trim) {
+            let (ip, prefix) = entry
+                .split_once('/')
+                .map_or((entry, None), |(ip, bits)| (ip, Some(bits)));
+            let addr = ip.parse::<std::net::IpAddr>().ok()?;
+            let (family, bits) = if addr.is_ipv4() {
+                ("ip", 32)
+            } else {
+                ("ipv6", 128)
+            };
+            if (key != "address" && key != family)
+                || fields.contains_key(family)
+                || addr.is_unspecified()
+                || addr.is_multicast()
+            {
+                return None;
+            }
+            if let Some(prefix) = prefix {
+                if prefix.parse::<u8>().ok()? > bits {
+                    return None;
+                }
+            }
+            fields.insert(family.into(), json!(addr.to_string()));
+        }
+    }
+    if !fields.contains_key("ip") && !fields.contains_key("ipv6") {
+        return None;
+    }
+    for key in ["mtu", "persistent-keepalive"] {
+        if let Some(value) = params.get(key) {
+            let n = value.parse::<u16>().ok()?;
+            if key == "mtu" && !(640..=9000).contains(&n) {
+                return None;
+            }
+            fields.insert(key.into(), json!(n));
+        }
+    }
+    if let Some(value) = params.get("reserved") {
+        let bytes = if value.contains(',') {
+            value
+                .split(',')
+                .map(|v| v.trim().parse::<u8>())
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?
+        } else {
+            decode64(value)?
+        };
+        if bytes.len() != 3 {
+            return None;
+        }
+        fields.insert("reserved".into(), json!(bytes));
+    }
+    Some(())
+}
+
+fn hopping_port(spec: &str) -> Option<u16> {
+    let mut first = None;
+    let mut count = 0u32;
+    for part in spec.split(',') {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (start, end) = (a.parse::<u16>().ok()?, b.parse::<u16>().ok()?);
+        if start == 0 || start > end {
+            return None;
+        }
+        count += u32::from(end - start) + 1;
+        if count > u32::from(u16::MAX) {
+            return None;
+        }
+        first.get_or_insert(start);
+    }
+    first
+}
+
 fn parse(line: &str) -> Option<ProxyConfig> {
     let (scheme, rest) = line.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
@@ -387,7 +517,10 @@ fn parse(line: &str) -> Option<ProxyConfig> {
     let kind = match scheme.as_str() {
         "vmess" => return vmess(body, name),
         "hy2" => "hysteria2",
-        "socks" | "socks5h" => "socks5",
+        "socks" | "socks5h" | "socks5s" => "socks5",
+        "wg" | "wireguard" => "wireguard",
+        "shadowsocks" => "ss",
+        k @ ("trusttunnel" | "snell") => k,
         "https" => "http",
         k @ ("http" | "ss" | "vless" | "trojan" | "socks5" | "hysteria2" | "anytls") => k,
         _ => return None,
@@ -403,16 +536,44 @@ fn parse(line: &str) -> Option<ProxyConfig> {
                 if matches!(value.as_str(), "false" | "0" | "no") => {}
             "plugin" if kind == "ss" => {}
             "udp" if kind != "http" && matches!(value.as_str(), "1" | "0" | "true" | "false") => {}
-            "sni" | "servername" if matches!(kind, "vless" | "trojan" | "anytls" | "hysteria2") => {
-            }
-            "alpn" if matches!(kind, "vless" | "anytls" | "hysteria2" | "trojan") => {}
+            "sni" | "servername"
+                if matches!(
+                    kind,
+                    "vless" | "trojan" | "anytls" | "hysteria2" | "trusttunnel"
+                ) => {}
+            "alpn"
+                if matches!(
+                    kind,
+                    "vless" | "anytls" | "hysteria2" | "trojan" | "trusttunnel"
+                ) => {}
             "fp" if matches!(kind, "vless" | "anytls" | "trojan") => {}
             "security" | "type" | "host" | "path" if matches!(kind, "vless" | "trojan") => {}
             "encryption" | "flow" | "pbk" | "sid" | "pqv" | "servicename" | "spx"
                 if kind == "vless" => {}
             "headertype" if value == "none" && kind == "vless" => {}
-            "mode" if kind == "vless" && value == "gun" => {}
-            "obfs" | "obfs-password" | "pinsha256" if kind == "hysteria2" => {}
+            "mode"
+                if kind == "vless"
+                    && ((get("type") == "grpc" && value == "gun")
+                        || (get("type") == "xhttp"
+                            && (value == "stream-one"
+                                || (value == "auto" && get("security") == "reality")))) => {}
+            "obfs" | "obfs-password" | "pinsha256" | "hop-interval" | "ports"
+                if kind == "hysteria2" => {}
+            "version" if kind == "snell" => {}
+            "public-key"
+            | "pre-shared-key"
+            | "address"
+            | "ip"
+            | "ipv6"
+            | "reserved"
+            | "mtu"
+            | "persistent-keepalive"
+                if kind == "wireguard" => {}
+            "quic"
+                if kind == "trusttunnel"
+                    && matches!(value.as_str(), "true" | "false" | "1" | "0") => {}
+            "tls"
+                if matches!(kind, "http" | "socks5") && matches!(value.as_str(), "1" | "true") => {}
             _ => return None,
         }
     }
@@ -430,9 +591,19 @@ fn parse(line: &str) -> Option<ProxyConfig> {
         _ => return None,
     };
     let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
+    let mut hopping = get("ports");
     let (host, port) = match endpoint.rsplit_once(':') {
+        Some((host, spec))
+            if kind == "hysteria2" && !spec.ends_with(']') && spec.contains([',', '-']) =>
+        {
+            if !hopping.is_empty() {
+                return None;
+            }
+            hopping = spec;
+            (host, hopping_port(spec)?)
+        }
         Some((host, p)) if !p.ends_with(']') => (host, p.parse().ok()?),
-        _ if kind == "hysteria2" => (endpoint, 443),
+        _ if matches!(kind, "hysteria2" | "trusttunnel") => (endpoint, 443),
         _ => return None,
     };
     if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
@@ -459,16 +630,45 @@ fn parse(line: &str) -> Option<ProxyConfig> {
     field(fields, "client-fingerprint", get("fp"));
     alpn(fields, get("alpn"));
     match kind {
-        "http" | "socks5" => {
+        "wireguard" => wireguard(&auth, fields, &q)?,
+        "snell" => {
+            let version = match get("version") {
+                "" => 4,
+                n => n.strip_prefix('v').unwrap_or(n).parse::<u8>().ok()?,
+            };
+            if !(3..=6).contains(&version) {
+                return None;
+            }
+            field(fields, "psk", &auth);
+            fields.insert("version".into(), json!(version));
+        }
+        "http" | "socks5" | "trusttunnel" => {
             if !auth.is_empty() {
-                let (u, p) = auth.split_once(':')?;
-                if u.is_empty() || p.is_empty() {
+                let unpacked;
+                let credentials = if kind == "socks5" && !auth.contains(':') {
+                    unpacked = base64_text(&auth)?;
+                    unpacked.as_str()
+                } else {
+                    auth.as_str()
+                };
+                let (u, p) = credentials.split_once(':')?;
+                if u.is_empty()
+                    || p.is_empty()
+                    || credentials.chars().any(char::is_control)
+                    || (kind == "socks5" && (u.len() > 255 || p.len() > 255))
+                {
                     return None;
                 }
                 field(fields, "username", u);
                 field(fields, "password", p);
             }
-            if scheme == "https" {
+            if kind == "trusttunnel" {
+                let quic = matches!(get("quic"), "true" | "1");
+                if !get("alpn").is_empty() && get("alpn") != if quic { "h3" } else { "h2" } {
+                    return None;
+                }
+                fields.insert("quic".into(), json!(quic));
+            } else if matches!(scheme.as_str(), "https" | "socks5s") || !get("tls").is_empty() {
                 fields.insert("tls".into(), json!(true));
             }
         }
@@ -524,6 +724,22 @@ fn parse(line: &str) -> Option<ProxyConfig> {
                 return None;
             }
             if kind == "hysteria2" {
+                if !hopping.is_empty() {
+                    hopping_port(hopping)?;
+                    field(fields, "ports", hopping);
+                }
+                if !get("hop-interval").is_empty() {
+                    let interval = get("hop-interval");
+                    let seconds = interval
+                        .strip_suffix('s')
+                        .unwrap_or(interval)
+                        .parse::<u32>()
+                        .ok()?;
+                    if hopping.is_empty() || seconds < 5 {
+                        return None;
+                    }
+                    fields.insert("hop-interval".into(), json!(seconds));
+                }
                 if !matches!(get("alpn"), "" | "h3")
                     || !matches!(get("obfs"), "" | "salamander" | "gecko")
                     || get("obfs").is_empty() != get("obfs-password").is_empty()
@@ -553,6 +769,9 @@ fn parse(line: &str) -> Option<ProxyConfig> {
             get("servicename"),
             kind == "vless",
         )?;
+        if get("type") == "xhttp" && !get("mode").is_empty() {
+            fields.get_mut("xhttp-opts")?["mode"] = json!(get("mode"));
+        }
     }
     Some(n)
 }
@@ -566,9 +785,9 @@ mod tests {
     };
 
     fn profile(text: &str) -> Config {
-        let (yaml, skipped) = normalize(text.into()).unwrap();
-        assert_eq!(skipped, 0);
-        let mut config: Config = serde_yaml::from_str(&yaml).unwrap();
+        let source = normalize(text.into()).unwrap();
+        assert_eq!(source.skipped, 0);
+        let mut config: Config = serde_yaml::from_str(&source.text).unwrap();
         prepare_profile(&mut config).unwrap();
         config
     }
@@ -581,7 +800,7 @@ mod tests {
             STANDARD.encode(yaml),
             URL_SAFE_NO_PAD.encode(yaml),
         ] {
-            assert_eq!(normalize(s).unwrap().0, yaml);
+            assert_eq!(normalize(s).unwrap().text, yaml);
         }
         let cfg = profile(yaml);
         assert!(!cfg.strict);
@@ -620,6 +839,83 @@ mod tests {
         assert_eq!(node.proxy_type, "hysteria2");
         assert_eq!(node.details["password"], "12345");
         assert_eq!(node.details["port"], 443);
+    }
+
+    #[test]
+    fn new_links_keep_their_transport_and_reject_conflicts() {
+        let secret = URL_SAFE_NO_PAD.encode([251; 32]);
+        let public = URL_SAFE_NO_PAD.encode([252; 32]);
+        let wg = format!("wg://{secret}@[::1]:1234?publicKey={public}&address=10.0.0.1%2F32%2Cfd00%3A%3A2%2F128&reserved=1,2,3&mtu=1280&keepalive=25");
+        let node = parse(&wg).unwrap();
+        assert_eq!(node.proxy_type, "wireguard");
+        assert_eq!(node.details["private-key"], STANDARD.encode([251; 32]));
+        assert_eq!(node.details["public-key"], STANDARD.encode([252; 32]));
+        assert_eq!(node.details["ip"], "10.0.0.1");
+        assert_eq!(node.details["ipv6"], "fd00::2");
+        assert_eq!(node.details["reserved"], json!([1, 2, 3]));
+        assert_eq!(node.details["persistent-keepalive"], 25);
+        for suffix in [
+            "&ip=10.0.0.2",
+            "&public-key=invalid",
+            "&mtu=10",
+            "&dns=invalid",
+        ] {
+            assert!(parse(&format!("{wg}{suffix}")).is_none());
+        }
+        let h3 =
+            parse("trusttunnel://test:p%40ss@[::1]?quic=true&alpn=h3&sni=test.invalid").unwrap();
+        assert_eq!(h3.details["password"], "p@ss");
+        assert_eq!(h3.details["quic"], true);
+        assert_eq!(h3.details["port"], 443);
+        let hy = parse("hy2://test@localhost:443,5000-5100?hopInterval=10s").unwrap();
+        assert_eq!(hy.details["port"], 443);
+        assert_eq!(hy.details["ports"], "443,5000-5100");
+        assert_eq!(hy.details["hop-interval"], 10);
+        for invalid in [
+            "hy2://test@host:500-443",
+            "hy2://test@host:0-65535",
+            "hy2://test@host:1-65535,33",
+            "snell://test@host:123?version=v2",
+            "snell://test@host:123?version=vv3",
+            "trusttunnel://test:pass@host:443?quic=true&alpn=h2",
+            "trusttunnel://test@host:443",
+            "trusttunnel://test:pass@host:443?insecure=1",
+            "socks5s://host:1080?tls=false",
+            "wg://test@host:2000?address=10.1.0.1&publicKey=bad",
+            "vless://0d93beef-fa11-4000-9abc-a0b1c2d3e4f5@host:443?type=xhttp&mode=packet-up",
+        ] {
+            assert!(parse(invalid).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn array_and_wrapped_links_match_saved_profile_on_reopen() {
+        let entries = [
+            "snell://local@localhost:123?version=v4#A",
+            "socks5s://dXNlcjpwYXNz@localhost:345#B",
+            "unknown://ignored",
+        ];
+        for text in [
+            serde_json::to_string(&entries).unwrap(),
+            serde_yaml::to_string(&entries).unwrap(),
+            format!(
+                "# profile: test\r\n{}\n",
+                STANDARD.encode(entries.join("\n"))
+            ),
+        ] {
+            let source = normalize(text).unwrap();
+            let (text, config, skipped) = super::super::parse_profile(source).await.unwrap();
+            assert_eq!(skipped, 1);
+            let reopened = profile(&text);
+            assert_eq!(
+                serde_json::to_value(&config).unwrap(),
+                serde_json::to_value(reopened).unwrap()
+            );
+            let nodes = config.proxies.unwrap();
+            assert_eq!(nodes[0].details["version"], 4);
+            assert_eq!(nodes[1].details["tls"], true);
+            assert_eq!(nodes[1].details["username"], "user");
+        }
     }
 
     #[test]

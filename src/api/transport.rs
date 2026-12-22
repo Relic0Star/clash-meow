@@ -8,6 +8,8 @@ const INSECURE: &str = "外部订阅必须使用 HTTPS，仅本机回环地址�
 const REDIRECT: &str = "订阅跳转已被拦截，请使用服务商提供的最终 HTTPS 链接";
 const PROXY: &str = "订阅代理不可用，请检查本机代理端口或代理地址";
 const FAILED: &str = "订阅连接失败，请检查网络、证书和订阅地址";
+const TOO_LARGE: &str = "订阅内容超过 32 MiB，已停止下载";
+const COMPRESSION: &str = "订阅压缩格式不支持或内容已损坏";
 
 fn local(url: &Url) -> bool {
     match url.host() {
@@ -103,6 +105,7 @@ pub(super) async fn fetch_subscription(
         .build()
         .map_err(|_| (StatusCode::BAD_GATEWAY, FAILED.to_owned()))?
         .get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
         .header(reqwest::header::USER_AGENT, agent)
         .send()
         .await
@@ -114,7 +117,24 @@ pub(super) async fn fetch_subscription(
 }
 
 pub(super) async fn read_body(mut response: Response) -> Result<Vec<u8>, ApiError> {
-    const TOO_LARGE: &str = "订阅内容超过 32 MiB，已停止下载";
+    let mut encodings = response
+        .headers()
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter();
+    let gzip = match encodings.next() {
+        None => false,
+        Some(v) if v.as_bytes().eq_ignore_ascii_case(b"identity") => false,
+        Some(v)
+            if v.as_bytes().eq_ignore_ascii_case(b"gzip")
+                || v.as_bytes().eq_ignore_ascii_case(b"x-gzip") =>
+        {
+            true
+        }
+        _ => return Err((StatusCode::BAD_GATEWAY, COMPRESSION.into())),
+    };
+    if encodings.next().is_some() {
+        return Err((StatusCode::BAD_GATEWAY, COMPRESSION.into()));
+    }
     let limit = super::PROFILE_BODY_LIMIT;
     let size = response.content_length().unwrap_or_default();
     if size > limit as u64 {
@@ -131,12 +151,50 @@ pub(super) async fn read_body(mut response: Response) -> Result<Vec<u8>, ApiErro
         }
         bytes.extend_from_slice(&chunk);
     }
+    if gzip {
+        return tokio::task::spawn_blocking(move || unpack_gzip(&bytes, limit))
+            .await
+            .map_err(super::internal_error)?;
+    }
     Ok(bytes)
+}
+
+fn unpack_gzip(bytes: &[u8], limit: usize) -> Result<Vec<u8>, ApiError> {
+    use std::io::Read;
+    // Bound the total across all members. Read through the trailer so truncated
+    // or corrupt downloads cannot replace the previous profile with a prefix.
+    let mut output = Vec::new();
+    flate2::read::MultiGzDecoder::new(bytes)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut output)
+        .map_err(|_| (StatusCode::BAD_GATEWAY, COMPRESSION.to_owned()))?;
+    if output.len() > limit {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE.into()));
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gzip_checks_total_size_and_trailers() {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(b"ab").unwrap();
+        let member = gz.finish().unwrap();
+        let mut data = member.repeat(2);
+        assert_eq!(unpack_gzip(&data, 4).unwrap(), b"abab");
+        assert_eq!(
+            unpack_gzip(&data, 3).unwrap_err().0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        data.pop();
+        assert_eq!(
+            unpack_gzip(&data, 4).unwrap_err().0,
+            StatusCode::BAD_GATEWAY
+        );
+    }
     #[test]
     fn external_http_and_redirect_downgrades_are_rejected() {
         for url in [

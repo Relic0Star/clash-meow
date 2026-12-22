@@ -1,6 +1,6 @@
 [package]
 name = "clash-meow"
-version = "0.1.18"
+version = "0.1.22"
 edition = "2021"
 publish = false
 
@@ -25,6 +25,7 @@ percent-encoding = "2.3"
 sha2 = "0.10"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tempfile = "3.27"
 clap = { version = "4.4", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -51,7 +52,7 @@ windows = { version = "0.58", features = ["Win32_Foundation", "Win32_NetworkMana
 
 [package.metadata.bundle]
 name = "Clash Meow"
-version = "0.1.18"
+version = "0.1.22"
 identifier = "com.clashmeow.app"
 short_description = "A Clash-compatible proxy tool"
 long_description = """
@@ -62,7 +63,7 @@ It supports various proxy protocols and provides comprehensive rule-based traffi
 [package.metadata.bundle.windows]
 license = "LICENSE"
 icon = "icon.ico"
-version = "0.1.18"
+version = "0.1.22"
 manufacturer = "Clash Meow Team"
 publisher_url = "https://github.com/Relic0Star/clash-meow"
 

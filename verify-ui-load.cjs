@@ -66,18 +66,24 @@ async function free(){
    await go('auto');assert.equal(await p.locator('[data-action=auto]').count(),0);
    assert.equal(await p.locator('.node.selected .pick').getAttribute('data-value'),names[2499]);
    const calls=await p.evaluate(async()=>{
-    const original=window.fetch;let calls=0;
-    window.fetch=(u,...a)=>{
-     if(!String(u).includes('/delay?'))return original(u,...a);
-     if(!new URL(u).searchParams.get('url')?.startsWith('https://'))throw Error('Unencrypted delay target');
-     calls++;return Promise.resolve(Response.json({delay:36}));
+    const original=window.fetch;let calls=0,requests=0;
+    window.fetch=(u,opts)=>{
+     if(!String(u).endsWith('/api/ui/delays'))return original(u,opts);
+     const names=JSON.parse(opts.body);
+     if(names.length>512||new Set(names).size!==names.length)throw Error('Invalid batch');
+     calls+=names.length; requests++;
+     const text=names.map((_,i)=>JSON.stringify([i,36])+'\n').reverse().join('');
+     const bytes=new TextEncoder().encode(text);
+     return Promise.resolve(new Response(new ReadableStream({start(c){
+      c.enqueue(bytes.slice(0,3));c.enqueue(bytes.slice(3));c.close();
+     }})));
     };
     document.querySelector('#actions [data-action=batch]').click();
     const deadline=performance.now()+12000;
-    while(calls<3000&&performance.now()<deadline)await new Promise(r=>setTimeout(r,10));
-    window.fetch=original;return calls;
+    while((calls<3000||document.querySelector('[data-action=batch]').textContent.includes('停止'))&&performance.now()<deadline)await new Promise(r=>setTimeout(r,10));
+    window.fetch=original;return {calls,requests};
    });
-   assert.equal(calls,3000);
+   assert.deepEqual(calls,{calls:3000,requests:6});
    await p.fill('#search','Frankfurt 2998');assert.equal(await p.innerText('.delay'),'36 ms');
    console.log('PASS paging, preserved selection, all 3000 delay results including unrendered nodes');
   }
@@ -116,19 +122,45 @@ async function free(){
    assert(await p.isDisabled('[data-action=saveApps]'));
    await go('nodes');
    await p.evaluate(()=>{
+    const original=window.fetch;
+    window.batchCalls=0;window.cancelled=0;
+    window.restoreFetch=()=>{window.fetch=original};
+    window.fetch=(url,opts)=>{
+     if(!String(url).endsWith('/api/ui/delays'))return original(url,opts);
+     window.batchCalls++;
+     return Promise.resolve(new Response(new ReadableStream({start(c){
+      const write=line=>c.enqueue(new TextEncoder().encode(line));
+      write('[0,19]\n');
+      opts.signal.addEventListener('abort',()=>{
+       window.cancelled++; write('[1,999]\n'); c.close();
+      },{once:true});
+     }})));
+    };
+   });
+   await go('batch');await p.waitForFunction(()=>window.batchCalls===1&&document.querySelector('.delay[data-value="Tokyo 0"]')?.textContent==='19 ms');
+   assert.match(await p.innerText('[data-action=batch]'),/停止测速/);
+   await go('batch');await p.waitForFunction(()=>window.cancelled===1);
+   assert.equal(await p.evaluate(()=>window.batchCalls),1);
+   // The selected card is pinned above the subscription's original order.
+   assert.equal(await p.locator('.delay[data-value="'+names[0]+'"]').innerText(),'19 ms');
+   assert.equal(await p.locator('.delay[data-value="'+names[1]+'"]').innerText(),'36 ms');
+   assert.equal(await p.locator('.delay').filter({hasText:/测速中|999 ms/}).count(),0);
+   await p.evaluate(()=>window.restoreFetch());
+   console.log('PASS cancel queued probes, preserve completed and previous samples, ignore late replies');
+   await p.evaluate(()=>{
     const original=window.fetch;window.aborted=0;window.probes=0;
     window.fetch=(url,opts)=>{
-     if(!String(url).includes('/delay?'))return original(url,opts);
+     if(String(url).includes('/delay?')){window.probes++;return Promise.resolve(Response.json({delay:17}))}
+     if(!String(url).endsWith('/api/ui/delays'))return original(url,opts);
      window.probes++;
-     if(window.probes>4)return Promise.resolve(Response.json({delay:17}));
      return new Promise((resolve,reject)=>opts.signal.addEventListener('abort',()=>{window.aborted++;reject(opts.signal.reason)},{once:true}));
     };
    });
-   await go('batch');await p.waitForFunction(()=>window.probes===4);
+   await go('batch');await p.waitForFunction(()=>window.probes===1);
    await go('settings');await go('restart');
-   await p.waitForFunction(()=>window.aborted===4);await go('nodes');
+   await p.waitForFunction(()=>window.aborted===1);await go('nodes');
    await p.locator('.delay').first().click();
-   await p.waitForFunction(()=>document.querySelector('.delay')?.textContent==='17 ms'&&window.probes===5);
+   await p.waitForFunction(()=>document.querySelector('.delay')?.textContent==='17 ms'&&window.probes===2);
    console.log('PASS navigation during routing save, duplicate suppression and cancellation of old batch on restart');
   }
   await go('settings');

@@ -324,6 +324,7 @@ impl ApiServer {
                 axum::routing::put(select_core_proxy),
             )
             .route("/api/core/proxies/:name/delay", get(core_proxy_delay))
+            .route("/api/ui/delays", axum::routing::post(batch_delays))
             .route("/api/core/dns/flush", axum::routing::post(flush_core_dns))
             .route(
                 "/api/core/connections/close",
@@ -643,8 +644,13 @@ async fn start_and_verify(state: &AppState, restart: bool) -> Result<(), ApiErro
 // A live process can still be loading rules and geodata. Keep stop and log requests responsive.
 async fn wait_for_controller(state: &AppState) -> Result<(), ApiError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    // On Windows a connect issued just before bind can spend half a second
+    // retrying even when the controller is already accepting fresh sockets.
+    // Limit only the early startup probes. Keep the normal health timeout.
+    let mut probe = Duration::from_millis(30);
+    let mut retry = Duration::from_millis(10);
     loop {
-        let (status, healthy, error) = core_health(state).await;
+        let (status, healthy, error) = probe_health(state, probe).await;
         if healthy {
             return Ok(());
         }
@@ -654,11 +660,17 @@ async fn wait_for_controller(state: &AppState) -> Result<(), ApiError> {
                 error.unwrap_or_else(|| "meow 核心未运行".into()),
             ));
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(retry).await;
+        retry = (retry * 2).min(Duration::from_millis(150));
+        probe = (probe * 3).min(Duration::from_millis(750));
     }
 }
 
 async fn core_health(state: &AppState) -> (&'static str, bool, Option<String>) {
+    probe_health(state, Duration::from_millis(750)).await
+}
+
+async fn probe_health(state: &AppState, timeout: Duration) -> (&'static str, bool, Option<String>) {
     let request = match controller_request(state, reqwest::Method::GET, "/version").await {
         Ok(request) => request,
         Err((_, message)) => {
@@ -670,7 +682,7 @@ async fn core_health(state: &AppState) -> (&'static str, bool, Option<String>) {
             return ("error", false, Some(message));
         }
     };
-    match request.timeout(Duration::from_millis(750)).send().await {
+    match request.timeout(timeout).send().await {
         Ok(response) if response.status().is_success() => {
             // Consume the small version body so idle polls can reuse the connection.
             let _ = response.bytes().await;
@@ -745,8 +757,11 @@ async fn tun_enabled(state: &AppState) -> Result<bool, ApiError> {
     Ok(live_tun(state).await?.enable)
 }
 
-fn tun_response(state: &AppState, enabled: bool) -> Json<serde_json::Value> {
-    let progress = state.tun.snapshot();
+fn tun_response(
+    state: &AppState,
+    enabled: bool,
+    progress: crate::tun_state::Progress,
+) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "protected":state.privacy.active(),
         "enable":enabled,"admin":elevated(),"service":service::available(),"supported":cfg!(windows),
@@ -756,14 +771,23 @@ fn tun_response(state: &AppState, enabled: bool) -> Json<serde_json::Value> {
 }
 
 async fn tun_status(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    let running = state.meow.lock().await.status() == Status::Running;
-    let enabled = if let Some(target) = state.tun.snapshot().pending {
-        // Report the last confirmed state during an in-flight transition.
-        !target
-    } else {
-        running && tun_enabled(&state).await?
-    };
-    Ok(tun_response(&state, enabled))
+    loop {
+        // A service handoff may hold the process lock while the old kernel exits.
+        // Return a coherent pending snapshot without waiting on that lock.
+        let progress = state.tun.snapshot();
+        if let Some(target) = progress.pending {
+            return Ok(tun_response(&state, !target, progress));
+        }
+        let enabled = if state.meow.lock().await.status() == Status::Running {
+            tun_enabled(&state).await
+        } else {
+            Ok(false)
+        };
+        // Discard a read (including a controller disconnect) from an old lease.
+        if progress.revision == state.tun.snapshot().revision {
+            return Ok(tun_response(&state, enabled?, progress));
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -795,8 +819,11 @@ async fn toggle_tun(
     }
     let running = state.meow.lock().await.status() == Status::Running;
     let current = running && tun_enabled(&state).await?;
-    state.tun.begin(target);
-    let pending = (toggle.background && current != target).then(|| tun_response(&state, current));
+    if current != target {
+        state.tun.begin(target);
+    }
+    let pending = (toggle.background && current != target)
+        .then(|| tun_response(&state, current, state.tun.snapshot()));
     let task = tokio::spawn(async move {
         let _guard = guard;
         let result = async {
@@ -814,7 +841,7 @@ async fn toggle_tun(
             .tun
             .finish(result.as_ref().err().map(|(_, e)| e.clone()));
         result?;
-        Ok(tun_response(&state, target))
+        Ok(tun_response(&state, target, state.tun.snapshot()))
     });
     if let Some(response) = pending {
         return Ok(response);
@@ -908,7 +935,7 @@ async fn clear_logs(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({"status":"success"}))
 }
 
-#[derive(Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Overview {
     download_total: u64,
@@ -946,6 +973,7 @@ fn count_connections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D:
 #[serde(default)]
 struct RuntimeQuery {
     overview: bool,
+    sample: bool,
     logs: bool,
     since: Option<u64>,
 }
@@ -998,16 +1026,135 @@ async fn ui_connections(
     snapshot_response(body)
 }
 
+// Share only the three traffic counters across overlapping UI polls. Each
+// kernel gets its own slot. Manual refreshes and connection lists stay live.
+#[derive(Default)]
+pub(crate) struct OverviewSample(tokio::sync::Mutex<Option<(std::time::Instant, Overview)>>);
+
+async fn read_overview(state: &AppState, sample: bool) -> Option<Overview> {
+    let slot = state.meow.lock().await.overview.clone();
+    let mut last = match slot.0.try_lock() {
+        Ok(last) => last,
+        Err(_) => {
+            let pending = slot.0.lock().await;
+            // A failed or cancelled request must not cause a queue of
+            // identical controller timeouts behind it.
+            pending.as_ref()?;
+            pending
+        }
+    };
+    if let Some((time, counters)) = *last {
+        if sample && time.elapsed() < Duration::from_millis(50) {
+            let mut core = state.meow.lock().await;
+            return (Arc::ptr_eq(&slot, &core.overview) && core.status() == Status::Running)
+                .then_some(counters);
+        }
+    }
+    *last = None;
+    let bytes = desktop_snapshot(state, false, None).await.ok()?;
+    let counters = serde_json::from_slice::<Overview>(&bytes).ok()?;
+    let mut core = state.meow.lock().await;
+    if !Arc::ptr_eq(&slot, &core.overview) || core.status() != Status::Running {
+        return None;
+    }
+    *last = Some((std::time::Instant::now(), counters));
+    Some(counters)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn overview_polls_share_counters_only_within_the_current_process() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::config::Config {
+        external_controller: Some(socket.local_addr().unwrap().to_string()),
+        ..Default::default()
+    };
+    let state =
+        ApiServer::new("127.0.0.1", 0, config, dir.path().join("config.yaml"), "").app_state();
+    *state.meow.lock().await = MeowCore::with_test_controller();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let calls = requests.clone();
+    let router = Router::new().route(
+        "/version",
+        get(move || {
+            let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            async move {
+                (
+                    [("x-meow-snapshot", "1")],
+                    Json(serde_json::json!({
+                        "connectionCount":n,"uploadTotal":0,"downloadTotal":0
+                    })),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    let (first, concurrent) =
+        tokio::join!(read_overview(&state, true), read_overview(&state, true));
+    assert_eq!(first.unwrap().connection_count, 1);
+    assert_eq!(concurrent.unwrap().connection_count, 1);
+    assert_eq!(
+        read_overview(&state, false).await.unwrap().connection_count,
+        2
+    );
+    let slot = state.meow.lock().await.overview.clone();
+    slot.0.lock().await.as_mut().unwrap().0 -= Duration::from_secs(1);
+    assert_eq!(
+        read_overview(&state, true).await.unwrap().connection_count,
+        3
+    );
+    *state.meow.lock().await = MeowCore::with_test_controller();
+    assert_eq!(
+        read_overview(&state, true).await.unwrap().connection_count,
+        4
+    );
+    state.meow.lock().await.stop().await.unwrap();
+    assert!(read_overview(&state, true).await.is_none());
+    assert_eq!(requests.load(Ordering::Relaxed), 4);
+    server.abort();
+}
+
+// Serialize directly into the response instead of building, then discarding,
+// JSON maps for every counter, log line and proxy field on each poll.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeResponse {
+    core: &'static str,
+    healthy: bool,
+    error: Option<String>,
+    admin: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disconnected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accelerator: Option<accelerator::Snapshot>,
+    // A requested but unavailable overview must still serialize as null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traffic: Option<Option<Overview>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<crate::system_proxy::SystemProxyStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    append: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logs: Option<Vec<String>>,
+}
+
 // Keep /api/state compatible for existing clients. The UI only needs the current page's data.
 async fn ui_runtime(
     State(state): State<AppState>,
     Query(query): Query<RuntimeQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<RuntimeResponse>, ApiError> {
     let overview = if query.overview {
-        match desktop_snapshot(&state, false, None).await {
-            Ok(bytes) => serde_json::from_slice::<Overview>(&bytes).ok(),
-            Err(_) => None,
-        }
+        read_overview(&state, query.sample && !state.privacy.active()).await
     } else {
         None
     };
@@ -1017,33 +1164,47 @@ async fn ui_runtime(
     } else {
         checked_health(&state).await
     };
-    let mut result = serde_json::json!({
-        "core": status, "healthy": healthy, "error": error, "admin": elevated(),
-    });
-    if state.privacy.active() {
-        result["protected"] = true.into();
-        result["disconnected"] = state.privacy.disconnected(&state).await.into();
-    } else if let Some(error) = state.privacy.error() {
-        result["restoreError"] = error.into();
-    }
-    if query.overview {
-        let priority = state.accelerator.snapshot();
-        if priority != accelerator::Snapshot::default() {
-            result["accelerator"] = serde_json::json!(priority);
-        }
-        result["traffic"] = serde_json::json!(overview);
-        result["proxy"] = serde_json::json!(crate::system_proxy::status().map_err(internal_error)?);
-    }
-    if query.logs {
-        let snapshot = state.meow.lock().await.log_snapshot(query.since);
-        result["revision"] = snapshot.revision.into();
-        if let Some(lines) = snapshot.lines {
-            result["append"] = snapshot.append.into();
-            result["retained"] = snapshot.retained.into();
-            result["logs"] = serde_json::Value::Array(lines.into_iter().map(Into::into).collect());
-        }
-    }
-    Ok(Json(result))
+    let protected = state.privacy.active();
+    let disconnected = if protected {
+        Some(state.privacy.disconnected(&state).await)
+    } else {
+        None
+    };
+    let logs = if query.logs {
+        Some(state.meow.lock().await.log_snapshot(query.since))
+    } else {
+        None
+    };
+    let delta = logs.as_ref().filter(|s| s.lines.is_some());
+    // Display only. Privileged operations still check the current token directly.
+    static ADMIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    Ok(Json(RuntimeResponse {
+        core: status,
+        healthy,
+        error,
+        admin: *ADMIN.get_or_init(elevated),
+        protected: protected.then_some(true),
+        disconnected,
+        restore_error: if protected {
+            None
+        } else {
+            state.privacy.error()
+        },
+        accelerator: query
+            .overview
+            .then(|| state.accelerator.snapshot())
+            .filter(|s| *s != accelerator::Snapshot::default()),
+        traffic: query.overview.then_some(overview),
+        proxy: query
+            .overview
+            .then(crate::system_proxy::status)
+            .transpose()
+            .map_err(internal_error)?,
+        revision: logs.as_ref().map(|s| s.revision),
+        append: delta.map(|s| s.append),
+        retained: delta.map(|s| s.retained),
+        logs: logs.and_then(|s| s.lines),
+    }))
 }
 
 async fn checked_health(state: &AppState) -> (&'static str, bool, Option<String>) {
@@ -1291,7 +1452,7 @@ async fn update_profile(
     }
     let response = fetch_subscription(&state, &url, Some(&options)).await?;
     let usage = crate::subscription::Usage::from_headers(response.headers(), &url);
-    let (text, skipped) = normalize_profile(parse_subscription_response(response).await?).await?;
+    let source = normalize_profile(parse_subscription_response(response).await?).await?;
     let _guard = state.config_change.lock().await;
     let current = state
         .profiles
@@ -1307,17 +1468,16 @@ async fn update_profile(
     let saved = tokio::fs::read(state.profiles.root().join("profiles").join(&current.file))
         .await
         .map_err(internal_error)?;
-    if saved == text.as_bytes() {
+    if saved == source.text.as_bytes() {
         state
             .profiles
             .save_usage(&id, &url, usage)
             .map_err(internal_error)?;
         return Ok(Json(
-            serde_json::json!({"status":"success","id":id,"reloaded":false,"skipped":skipped}),
+            serde_json::json!({"status":"success","id":id,"reloaded":false,"skipped":source.skipped}),
         ));
     }
-    let (text, config, omitted) = parse_profile(text).await?;
-    let skipped = skipped + omitted;
+    let (text, config, skipped) = parse_profile(source).await?;
     let save = || state.profiles.save_download(&current, &text, &saved, usage);
     if current.active {
         apply_with_commit(&state, config, ConfigSource::Profile, save).await?;
@@ -1341,9 +1501,8 @@ async fn save_profile_content(
     State(state): State<AppState>,
     Json(payload): Json<SaveProfileContent>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let (text, skipped) = normalize_profile(payload.file_data.unwrap_or_default()).await?;
-    let (file_data, config, omitted) = parse_profile(text).await?;
-    let skipped = skipped + omitted;
+    let source = normalize_profile(payload.file_data.unwrap_or_default()).await?;
+    let (file_data, config, skipped) = parse_profile(source).await?;
     let _guard = state.config_change.lock().await;
     let profiles = state.profiles.list().map_err(internal_error)?;
     let profile = if let Some(id) = payload.uid.or(payload.id) {
@@ -1398,27 +1557,42 @@ async fn parse_subscription_response(
     })
 }
 
-async fn normalize_profile(text: String) -> Result<(String, usize), ApiError> {
+async fn normalize_profile(text: String) -> Result<links::Normalized, ApiError> {
     tokio::task::spawn_blocking(move || links::normalize(text))
         .await
         .map_err(internal_error)?
 }
 
-async fn parse_profile(text: String) -> Result<(String, crate::config::Config, usize), ApiError> {
+async fn parse_profile(
+    source: links::Normalized,
+) -> Result<(String, crate::config::Config, usize), ApiError> {
     tokio::task::spawn_blocking(move || {
-        let mut config: crate::config::Config = serde_yaml::from_str(&text).map_err(|error| {
-            let at = error
-                .location()
-                .map(|pos| format!("（第 {} 行，第 {} 列）", pos.line(), pos.column()))
-                .unwrap_or_default();
-            (
-                StatusCode::BAD_REQUEST,
-                format!("无法识别订阅格式{at}，请提供 Clash YAML 或节点分享链接"),
-            )
-        })?;
+        let links::Normalized {
+            text,
+            proxies,
+            skipped,
+        } = source;
+        // URI lists have already been decoded. Use serde's empty-document
+        // defaults (no listener overrides), identical to reading the saved YAML.
+        let mut config: crate::config::Config =
+            serde_yaml::from_str(if proxies.is_some() { "{}" } else { &text }).map_err(
+                |error| {
+                    let at = error
+                        .location()
+                        .map(|pos| format!("（第 {} 行，第 {} 列）", pos.line(), pos.column()))
+                        .unwrap_or_default();
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("无法识别订阅格式{at}，请提供 Clash YAML 或节点分享链接"),
+                    )
+                },
+            )?;
+        if proxies.is_some() {
+            config.proxies = proxies;
+        }
         let omitted = crate::profile_store::prepare_profile(&mut config)
             .map_err(|error| (StatusCode::BAD_REQUEST, format!("订阅配置无效：{error}")))?;
-        Ok((text, config, omitted))
+        Ok((text, config, skipped + omitted))
     })
     .await
     .map_err(internal_error)?
@@ -1456,9 +1630,8 @@ async fn import_profile(
             "需要提供订阅链接或本地配置路径".into(),
         ));
     };
-    let (text, skipped) = normalize_profile(text).await?;
-    let (text, _, omitted) = parse_profile(text).await?;
-    let skipped = skipped + omitted;
+    let source = normalize_profile(text).await?;
+    let (text, _, skipped) = parse_profile(source).await?;
     let name = payload.name.unwrap_or_else(|| "导入配置".into());
     let _guard = state.config_change.lock().await;
     let id = state
@@ -1652,6 +1825,10 @@ async fn apply_with_commit(
         let local = state.config.read().await;
         config.core_path = local.core_path.clone();
         if matches!(source, ConfigSource::Profile) {
+            // These three switches belong to the client. A subscription
+            // refresh must not silently change dial or measurement policy.
+            config.unified_delay = local.unified_delay;
+            config.tcp_concurrent = local.tcp_concurrent;
             config.vision_preconnect = local.vision_preconnect;
             crate::profile_store::inherit_listeners(&mut config, &local);
         }
@@ -1703,7 +1880,7 @@ async fn apply_with_commit(
                 return Ok(false);
             }
             if let Some(prepared) =
-                live_reload::Prepared::with_routing(state, config.clone(), &chain, routing).await?
+                live_reload::Prepared::from_saved(state, &config, &yaml, &chain, routing).await?
             {
                 let previous_yaml = std::fs::read(&state.config_path).map_err(internal_error)?;
                 prepared
@@ -1882,17 +2059,23 @@ async fn controller_request(
     method: reqwest::Method,
     path: &str,
 ) -> Result<reqwest::RequestBuilder, ApiError> {
-    {
+    // Read the controller and its process-bound pool under one lock. A service
+    // handoff must not pair a new lease's client with the previous local URL.
+    let config = state.config.read().await;
+    let client = {
         let mut core = state.meow.lock().await;
         if core.managed() {
-            let client = core.controller().ok_or((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "TUN 服务连接已断开，请检查网络保护状态".into(),
-            ))?;
+            let client = core.controller().ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "TUN 服务连接已断开，请检查网络保护状态".into(),
+                )
+            })?;
             return Ok(core.lease().unwrap().request(&client, method, path));
         }
-    }
-    let config = state.config.read().await;
+        core.controller()
+            .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "meow 核心未运行".into()))?
+    };
     let controller = config
         .external_controller
         .as_deref()
@@ -1922,12 +2105,6 @@ async fn controller_request(
         _ => {}
     }
     url.set_path(path);
-    let client = state
-        .meow
-        .lock()
-        .await
-        .controller()
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "meow 核心未运行".into()))?;
     let mut request = client.request(method, url);
     if let Some(secret) = config.secret.as_deref().filter(|value| !value.is_empty()) {
         request = request.bearer_auth(secret);
@@ -2140,15 +2317,25 @@ async fn core_proxy_delay(
     let url = transport::source(&url)
         .map_err(|_| (StatusCode::BAD_REQUEST, "外部测速仅支持 HTTPS".to_owned()))?
         .to_string();
-    let mut request = controller_request(
+    let request = controller_request(
         &state,
         reqwest::Method::GET,
         &format!("/proxies/{encoded}/delay"),
     )
-    .await?
-    .timeout(Duration::from_millis(timeout.saturating_add(1000)))
-    .query(&[("url", url), ("timeout", timeout.to_string())]);
-    if let Some(expected) = q.expected {
+    .await?;
+    measure_delay(request, &url, timeout, q.expected).await
+}
+
+async fn measure_delay(
+    request: reqwest::RequestBuilder,
+    url: &str,
+    timeout: u64,
+    expected: Option<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut request = request
+        .timeout(Duration::from_millis(timeout.saturating_add(1000)))
+        .query(&[("url", url), ("timeout", &timeout.to_string())]);
+    if let Some(expected) = expected {
         request = request.query(&[("expected", expected)]);
     }
     let response = request.send().await.map_err(|error| {
@@ -2172,6 +2359,65 @@ async fn core_proxy_delay(
         return Err((StatusCode::BAD_GATEWAY, "Meow 未返回有效延迟".into()));
     }
     Ok(Json(sample))
+}
+
+// One browser connection for a whole page of results. The response body owns
+// the futures, so disconnection drops queued and in-flight requests together.
+async fn batch_delays(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(names): Json<Vec<String>>,
+) -> Result<impl IntoResponse, ApiError> {
+    use futures_util::{stream, StreamExt};
+    const WIDTH: usize = 8;
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(WIDTH);
+    if !privacy::local_origin(&headers, state.manager_port) {
+        return Err((StatusCode::FORBIDDEN, "Invalid origin".into()));
+    }
+    state.privacy.check_idle()?;
+    if names.is_empty()
+        || names.len() > 512
+        || names
+            .iter()
+            .any(|name| matches!(name.as_str(), "" | "." | ".."))
+        || names.iter().collect::<std::collections::HashSet<_>>().len() != names.len()
+    {
+        return Err((StatusCode::BAD_REQUEST, "Invalid batch".into()));
+    }
+    let results = stream::iter(names.into_iter().enumerate())
+        .map(move |(index, name)| {
+            let state = state.clone();
+            async move {
+                let _permit = SLOTS.acquire().await.expect("static probe limiter");
+                // A failed node also returns HTTP 503. Only a lost controller
+                // or a protection transition should stop the entire stream.
+                let ended = |_| std::io::Error::other("probe session ended");
+                state.privacy.check_idle().map_err(ended)?;
+                let path = format!("/proxies/{}/delay", encode_proxy_name(&name));
+                let request = controller_request(&state, reqwest::Method::GET, &path)
+                    .await
+                    .map_err(ended)?;
+                let delay = measure_delay(
+                    request,
+                    "https://cp.cloudflare.com/generate_204",
+                    8000,
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|Json(sample)| sample["delay"].as_u64())
+                .unwrap_or_default();
+                Ok::<_, std::io::Error>(format!("[{index},{delay}]\n"))
+            }
+        })
+        .buffer_unordered(WIDTH);
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "application/x-ndjson"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        axum::body::Body::from_stream(results),
+    ))
 }
 
 async fn core_post_empty(state: &AppState, path: &str) -> Result<(), (StatusCode, String)> {

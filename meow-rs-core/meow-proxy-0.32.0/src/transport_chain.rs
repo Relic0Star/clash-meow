@@ -38,6 +38,14 @@ impl TransportChain {
         self.layers.is_empty()
     }
 
+    #[cfg(feature = "vless-vision")]
+    pub(crate) fn is_single_tls(&self) -> bool {
+        self.layers.len() == 1
+            && self.layers[0]
+                .as_any()
+                .is_some_and(|layer| layer.is::<meow_transport::tls::TlsLayer>())
+    }
+
     /// Append a layer to the end of the chain (applied last).
     pub fn push(&mut self, layer: Box<dyn Transport>) {
         self.layers.push(layer);

@@ -41,7 +41,7 @@ foreach ($key in 'PATH','LIBCLANG_PATH','CARGO_TARGET_DIR','MEOW_VERSION_SUFFIX'
 }
 try {
     $env:MEOW_WINTUN_DLL = (Resolve-Path -LiteralPath $driver).Path
-    $env:MEOW_VERSION_SUFFIX = '-clash.5'
+    $env:MEOW_VERSION_SUFFIX = '-clash.7'
     $env:CARGO_TARGET_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDirectory)
     if (!$env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '6' }
     if (!$env:CMAKE_BUILD_PARALLEL_LEVEL) { $env:CMAKE_BUILD_PARALLEL_LEVEL = $env:CARGO_BUILD_JOBS }
@@ -53,10 +53,14 @@ try {
         $common = Join-Path $PSScriptRoot 'meow-rs-core\meow-common-0.32.0\Cargo.toml'
         & cargo test --manifest-path $common --lib @flags -- 'process_lookup::' --test-threads=1
         if ($LASTEXITCODE) { throw "Meow process lookup tests failed ($LASTEXITCODE)" }
-        & cargo test --manifest-path $proxy --lib @flags -- 'vless_adapter::' 'group::selector::' 'group::urltest::' 'group::fallback::' --test-threads=1
+        & cargo test --manifest-path $proxy --lib @flags -- 'vless_adapter::' 'preconnect::' 'trojan::' 'health::tests::unified_delay' 'group::selector::' 'group::urltest::' 'group::fallback::' --test-threads=1
         if ($LASTEXITCODE) { throw "Meow adapter tests failed ($LASTEXITCODE)" }
+        & cargo test --manifest-path $proxy --features trusttunnel-h3 --lib @flags -- 'trusttunnel::' --test-threads=2
+        if ($LASTEXITCODE) { throw "TrustTunnel adapter tests failed ($LASTEXITCODE)" }
+        & cargo test --manifest-path $proxy --features trusttunnel-h3 --test trusttunnel_integration @flags -- --test-threads=1
+        if ($LASTEXITCODE) { throw "TrustTunnel loopback tests failed ($LASTEXITCODE)" }
     }
-    & cargo build --manifest-path $manifest --bin meow @flags
+    & cargo build --manifest-path $manifest --bin meow --features trusttunnel-h3 @flags
     if ($LASTEXITCODE) { throw "Meow kernel build failed ($LASTEXITCODE)" }
     $binary = Join-Path $env:CARGO_TARGET_DIR "$target\release\meow.exe"
     & $binary --version

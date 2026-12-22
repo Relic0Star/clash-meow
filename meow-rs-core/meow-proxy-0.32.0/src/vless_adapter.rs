@@ -67,41 +67,11 @@ struct DialPhases {
 }
 
 #[cfg(feature = "vless-vision")]
-#[path = "vision_spare.rs"]
-mod vision_spare;
-
-#[cfg(feature = "vless-vision")]
-static PRECONNECT_ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    !matches!(
-        std::env::var("MEOW_VISION_PRECONNECT").as_deref(),
-        Ok("0" | "off" | "false")
-    )
-});
-
-// WrappedProxy owns the per-node socket policy and exposes only ProxyAdapter.
-// Enter through its dial scope so a manual pick cannot bypass that policy.
-// The private marker never comes from network metadata or a user request.
-#[cfg(feature = "vless-vision")]
-tokio::task_local! {
-    static PREPARE_ONLY: ();
-}
-
-#[cfg(feature = "vless-vision")]
-pub(crate) async fn prepare_selected(proxy: &dyn ProxyAdapter) {
-    if proxy.adapter_type() != AdapterType::Vless
-        || proxy.has_configured_dialer()
-        || !*PRECONNECT_ENABLED
-        || tokio::runtime::Handle::try_current().is_err()
-    {
-        return;
-    }
-    let metadata = Metadata::default();
-    let _ = PREPARE_ONLY.scope((), proxy.dial_tcp(&metadata)).await;
-}
+use crate::preconnect;
 
 pub struct VlessAdapter {
     #[cfg(feature = "vless-vision")]
-    spare: vision_spare::Slot,
+    spare: preconnect::Slot,
     name: SmolStr,
     server: SmolStr,
     port: u16,
@@ -143,7 +113,7 @@ impl VlessAdapter {
     ) -> Self {
         Self {
             #[cfg(feature = "vless-vision")]
-            spare: vision_spare::Slot::default(),
+            spare: preconnect::Slot::default(),
             name: SmolStr::from(name),
             server: SmolStr::from(server),
             port,
@@ -365,19 +335,8 @@ impl VlessAdapter {
         Ok((stream, phases))
     }
 
-    // Only ordinary, direct Vision TCP requests can use the spare transport.
-    // Resolver calls, chains, probes and non-default socket policies stay on
-    // their original task with all their task-local scopes intact.
     #[cfg(feature = "vless-vision")]
-    fn may_preconnect(&self, internal: bool) -> bool {
-        use meow_common::socket_protect as socket;
-        if internal
-            || self.flow != Some(VlessFlow::XtlsRprxVision)
-            || self.transport.len() != 1
-            || self.dialer.is_proxy()
-        {
-            return false;
-        }
+    fn may_preconnect(&self, metadata: &Metadata) -> bool {
         #[cfg(feature = "vless-encryption")]
         if self.encryption.is_some() {
             return false;
@@ -386,28 +345,13 @@ impl VlessAdapter {
         if self.mux.is_some() {
             return false;
         }
-        let opts = meow_common::dialer_opts();
-        let fence = socket::resolution_fence();
-        !opts.needs_socket2()
-            && opts.ip_version == meow_common::IpVersion::Dual
-            && !socket::in_dns_via_proxy_dial()
-            && !fence.in_host_resolver
-            && !fence.in_proxy_server_resolution
-            && socket::resolution_family().is_none()
-            && *PRECONNECT_ENABLED
+        preconnect::eligible(metadata, &self.transport, self.dialer.as_ref())
     }
 
     #[cfg(feature = "vless-vision")]
     fn preconnect(&self) {
-        let server = self.server.clone();
-        let port = self.port;
-        let transport = Arc::clone(&self.transport);
-        let dialer = Arc::clone(&self.dialer);
-        self.spare.prepare(async move {
-            let raw = dialer.dial(&server, port, false).await.ok()?;
-            let mut stream = transport.connect(raw).await.ok()?;
-            meow_transport::supports_raw_passthrough(&mut *stream).then_some(stream)
-        });
+        self.spare
+            .prepare_tls(&self.server, self.port, &self.transport, &self.dialer);
     }
 
     async fn encrypt(
@@ -550,10 +494,10 @@ impl ProxyAdapter for VlessAdapter {
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         #[cfg(feature = "vless-vision")]
-        if metadata.dst_port == 0 && PREPARE_ONLY.try_with(|_| ()).is_ok() {
+        if preconnect::selection_only(metadata) {
             // No mux stream, destination, VLESS header or user payload. Only
             // enqueue the bounded outer handshake, never await it on selection.
-            if self.may_preconnect(false) {
+            if self.may_preconnect(metadata) {
                 self.preconnect();
             }
             return Err(MeowError::NotSupported("preconnect only".into()));
@@ -574,7 +518,7 @@ impl ProxyAdapter for VlessAdapter {
         let t0 = Instant::now();
         let internal = metadata.is_internal();
         #[cfg(feature = "vless-vision")]
-        let eligible = self.may_preconnect(internal);
+        let eligible = self.may_preconnect(metadata);
         #[cfg(feature = "vless-vision")]
         let ((mut stream, phases), preconnected) = if eligible {
             // Poll the spare first to avoid opening a redundant socket on a hit.
@@ -769,6 +713,8 @@ impl ProxyAdapter for VlessAdapter {
 mod tests {
     use super::*;
     use crate::dialer::DirectDialer;
+    #[cfg(feature = "vless-vision")]
+    use crate::preconnect::{prepare_selected, PRECONNECT_ENABLED};
     use meow_common::AdapterType;
 
     #[cfg(feature = "vless-vision")]
@@ -776,14 +722,17 @@ mod tests {
     async fn preconnect_excludes_probes_resolver_and_custom_dials() {
         use meow_transport::tls::{TlsConfig, TlsLayer};
         let mut a = make_adapter(Some(VlessFlow::XtlsRprxVision), false);
-        assert!(!a.may_preconnect(false));
+        assert!(!a.may_preconnect(&Metadata::default()));
         Arc::get_mut(&mut a.transport).unwrap().push(Box::new(
             TlsLayer::new(&TlsConfig::new("example.com")).unwrap(),
         ));
-        assert_eq!(a.may_preconnect(false), *PRECONNECT_ENABLED);
-        assert!(!a.may_preconnect(true));
+        assert_eq!(a.may_preconnect(&Metadata::default()), *PRECONNECT_ENABLED);
+        assert!(!a.may_preconnect(&Metadata {
+            internal: true,
+            ..Default::default()
+        }));
         meow_common::socket_protect::dns_via_proxy_dial_scope(async {
-            assert!(!a.may_preconnect(false));
+            assert!(!a.may_preconnect(&Metadata::default()));
         })
         .await;
         let opts = meow_common::DialerOpts {
@@ -791,11 +740,21 @@ mod tests {
             ..Default::default()
         };
         meow_common::dialer_opts_scope(opts, async {
-            assert!(!a.may_preconnect(false));
+            assert!(!a.may_preconnect(&Metadata::default()));
         })
         .await;
         a.flow = None;
-        assert!(!a.may_preconnect(false));
+        assert_eq!(a.may_preconnect(&Metadata::default()), *PRECONNECT_ENABLED);
+        for conn_type in [meow_common::ConnType::Inner, meow_common::ConnType::Tunnel] {
+            assert!(!a.may_preconnect(&Metadata {
+                conn_type,
+                ..Default::default()
+            }));
+        }
+        Arc::get_mut(&mut a.transport).unwrap().push(Box::new(
+            TlsLayer::new(&TlsConfig::new("example.com")).unwrap(),
+        ));
+        assert!(!a.may_preconnect(&Metadata::default()));
     }
 
     #[cfg(feature = "vless-vision")]
