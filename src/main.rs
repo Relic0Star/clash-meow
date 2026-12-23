@@ -6,6 +6,9 @@ mod args;
 mod config;
 mod core;
 #[cfg(windows)]
+#[path = "../meow-rs-core/meow-listener-0.32.0/src/tun/dns_recovery.rs"]
+mod dns_recovery;
+#[cfg(windows)]
 mod installer;
 mod language;
 mod profile_store;
@@ -78,6 +81,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener =
         tokio::net::TcpListener::bind((api_server.host.as_str(), api_server.port)).await?;
     let port = api_server.port;
+    #[cfg(windows)]
+    if unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() } {
+        core::meow_core::recover_dns(None);
+    }
     let shutdown = api_server.clone();
     #[cfg(windows)]
     let desktop_boot = if !args.headless {

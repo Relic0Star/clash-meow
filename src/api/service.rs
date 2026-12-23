@@ -19,7 +19,9 @@ mod broker;
 mod platform;
 pub(crate) use platform::manage;
 const NAME: &str = "ClashMeowTun";
-const PIPE: &str = r"\\.\pipe\ClashMeowTun-v1";
+// A v1 worker can leave loopback DNS behind on forced shutdown. Require the
+// matching supervisor before handing a new TUN session to a service.
+const PIPE: &str = r"\\.\pipe\ClashMeowTun-v2";
 const MISSING: &str = "请在设置中安装或修复 TUN 服务";
 const FAILURE: &str = "TUN 服务启动失败，请检查端口、网卡和配置，或在设置中修复服务";
 const UNSUPPORTED: &str = "服务模式仅支持本机监听、内置内核和静态节点，请检查配置";
@@ -105,6 +107,7 @@ fn worker(_: Vec<std::ffi::OsString>) {
     };
     let result = (|| -> Result<()> {
         platform::verify_worker()?;
+        crate::core::meow_core::recover_dns(None);
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -223,7 +226,10 @@ async fn connect() -> Result<(NamedPipeClient, u32), ApiError> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err((StatusCode::SERVICE_UNAVAILABLE, MISSING.into()))
+    Err((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "无法连接新版 TUN 服务，请点击 TUN 旁的齿轮并选择「修复服务」".into(),
+    ))
 }
 fn prepare_start(
     path: &std::path::Path,

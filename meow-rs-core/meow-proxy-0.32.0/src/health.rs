@@ -11,7 +11,7 @@ use smol_str::SmolStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, trace, warn};
 
@@ -988,7 +988,14 @@ where
             .map(|()| None);
     }
     send_request(&mut stream, parsed, "HEAD", "keep-alive").await?;
-    let first = read_head(&mut stream).await?;
+    let mut stream = BufReader::with_capacity(2048, stream);
+    let (first, reusable) = read_head(&mut stream).await?;
+    if !reusable {
+        // The peer can delay FIN well beyond the probe timeout. A response
+        // that forbids reuse is already the final measurement.
+        check_status(first, ranges)?;
+        return Ok(None);
+    }
     // As in mihomo's `URLTest`: the second timer starts once the first
     // response is fully read, before the warm request goes on the wire.
     let second = Instant::now();
@@ -997,6 +1004,7 @@ where
             Err(e) => Err(format!("second request not sent: {e}")),
             Ok(()) => read_status_line(&mut stream)
                 .await
+                .map(|(code, _)| code)
                 .map_err(|e| format!("second response not read: {e}")),
         }
     };
@@ -1049,30 +1057,41 @@ fn check_status(status: u16, ranges: &[(u16, u16)]) -> Result<(), String> {
 /// Read a response head (status line + headers) and return its status; a
 /// `HEAD` response has no body, so the connection is then ready for the
 /// next request.
-async fn read_head<S>(stream: &mut S) -> Result<u16, String>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    let status = read_status_line(stream).await?;
-    // Status line consumed with its CRLF; the head ends at an empty line.
-    let mut tail = [0u8; 4];
-    tail[2..].copy_from_slice(b"\r\n");
-    let mut byte = [0u8; 1];
-    for _ in 0..16 * 1024 {
-        let n = stream
-            .read(&mut byte)
+async fn read_head<S: AsyncBufRead + Unpin>(stream: &mut S) -> Result<(u16, bool), String> {
+    let (status, persistent) = read_status_line(stream).await?;
+    let mut remaining = 16 * 1024;
+    let mut close = false;
+    let mut keep_alive = false;
+    let mut line = Vec::with_capacity(128);
+    loop {
+        line.clear();
+        let n = (&mut *stream)
+            .take(remaining)
+            .read_until(b'\n', &mut line)
             .await
             .map_err(|e| format!("read: {e}"))?;
-        if n == 0 {
-            return Err("eof in response headers".into());
+        remaining -= n as u64;
+        if !line.ends_with(b"\r\n") {
+            return Err(if remaining == 0 {
+                "response headers too large"
+            } else {
+                "eof in response headers"
+            }
+            .into());
         }
-        tail.rotate_left(1);
-        tail[3] = byte[0];
-        if &tail == b"\r\n\r\n" {
-            return Ok(status);
+        if line == b"\r\n" {
+            return Ok((status, !close && (persistent || keep_alive)));
+        }
+        if let Some(value) = line
+            .get(11..)
+            .filter(|_| line[..11].eq_ignore_ascii_case(b"connection:"))
+        {
+            for token in value.split(|&c| c == b',') {
+                close |= token.trim_ascii().eq_ignore_ascii_case(b"close");
+                keep_alive |= token.trim_ascii().eq_ignore_ascii_case(b"keep-alive");
+            }
         }
     }
-    Err("response headers too large".into())
 }
 
 async fn send_get_and_check<S>(
@@ -1084,7 +1103,8 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     send_request(&mut stream, parsed, "GET", "close").await?;
-    check_status(read_status_line(&mut stream).await?, ranges)
+    let mut stream = BufReader::with_capacity(1024, stream);
+    check_status(read_status_line(&mut stream).await?.0, ranges)
 }
 
 async fn send_request<S>(
@@ -1132,40 +1152,25 @@ where
     stream.flush().await.map_err(|e| format!("flush: {e}"))
 }
 
-async fn read_status_line<S>(stream: &mut S) -> Result<u16, String>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    let mut buf = [0u8; 1024];
-    // `len` counts bytes past `buf` too: a status line longer than the
-    // buffer keeps draining to its CRLF so a following `read_head` still
-    // finds the headers where they start; `buf` then holds the truncated
-    // line, whose version and code are intact.
-    let mut len = 0usize;
-    let mut byte = [0u8; 1];
-    let mut prev = 0u8;
-    loop {
-        let n = stream
-            .read(&mut byte)
-            .await
-            .map_err(|e| format!("read: {e}"))?;
-        if n == 0 {
-            return Err("eof before status line".into());
+async fn read_status_line<S: AsyncBufRead + Unpin>(stream: &mut S) -> Result<(u16, bool), String> {
+    // Keep the previous upper bound and drain long reason phrases. Buffering
+    // avoids a TLS read and async dispatch for every byte of the response.
+    let mut buf = Vec::with_capacity(128);
+    let len = stream
+        .take(17 * 1024 + 1)
+        .read_until(b'\n', &mut buf)
+        .await
+        .map_err(|e| format!("read: {e}"))?;
+    if !buf.ends_with(b"\r\n") {
+        return Err(if len > 17 * 1024 {
+            "status line too long"
+        } else {
+            // Keep the diagnostic used by chain_health::failure_reason.
+            "eof before status line"
         }
-        if len < buf.len() {
-            buf[len] = byte[0];
-        }
-        len += 1;
-        let end = prev == b'\r' && byte[0] == b'\n';
-        prev = byte[0];
-        if end {
-            break;
-        }
-        if len > buf.len() + 16 * 1024 {
-            return Err("status line too long".into());
-        }
+        .into());
     }
-    let line = std::str::from_utf8(&buf[..len.min(buf.len())])
+    let line = std::str::from_utf8(&buf[..len.min(1024)])
         .map_err(|_| "status line not utf-8".to_string())?;
     // HTTP/1.x status line: "HTTP/1.1 204 No Content\r\n"
     let mut parts = line.split_whitespace();
@@ -1178,6 +1183,7 @@ where
         .ok_or_else(|| format!("missing status code: {line:?}"))?;
     code_str
         .parse::<u16>()
+        .map(|code| (code, version == "HTTP/1.1"))
         .map_err(|_| format!("bad status code: {code_str:?}"))
 }
 
@@ -1462,6 +1468,41 @@ mod tests {
         assert!(request.contains("User-Agent: clash.meta/"), "{request}");
     }
 
+    #[tokio::test]
+    async fn unified_delay_reuse_honours_http_version_and_connection_tokens() {
+        for (version, headers, reusable) in [
+            ("1.0", "", false),
+            ("1.0", "Connection: keep-alive\r\n", true),
+            ("1.1", "X-Connection: close\r\n", true),
+            (
+                "1.1",
+                "Connection: keep-alive\r\nConnection: Upgrade, CLOSE\r\n",
+                false,
+            ),
+            ("1.1", "connection:\tClose\r\n", false),
+        ] {
+            let wire = format!("HTTP/{version} 204 OK\r\n{headers}\r\nnext");
+            let mut reader = BufReader::with_capacity(3, wire.as_bytes());
+            assert_eq!(read_head(&mut reader).await.unwrap(), (204, reusable));
+            let mut tail = [0; 4];
+            reader.read_exact(&mut tail).await.unwrap();
+            assert_eq!(&tail, b"next");
+        }
+    }
+
+    #[tokio::test]
+    async fn unified_delay_headers_are_bounded_and_complete() {
+        let line = "x".repeat(16 * 1024);
+        for wire in [
+            format!("HTTP/1.1 204 OK\r\nX: {line}\r\n\r\n"),
+            format!("HTTP/1.1 204 {line}{line}\r\n\r\n"),
+            "HTTP/1.1 204 OK\r\nConnection: close\r\n".to_string(),
+            "HTTP/1.1 204 OK\r\nX: partial".to_string(),
+        ] {
+            assert!(read_head(&mut wire.as_bytes()).await.is_err());
+        }
+    }
+
     /// A status line longer than the read buffer drains to its CRLF
     /// instead of leaving the tail for `read_head` to scan as headers:
     /// the truncated copy still carries version and code, and the head
@@ -1474,7 +1515,10 @@ mod tests {
         let srv = tokio::spawn(async move {
             server.write_all(wire.as_bytes()).await.unwrap();
         });
-        let status = read_head(&mut client).await.expect("status parses");
+        let (status, reusable) = read_head(&mut BufReader::new(&mut client))
+            .await
+            .expect("status parses");
+        assert!(reusable);
         srv.await.unwrap();
         assert_eq!(status, 204);
     }

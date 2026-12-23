@@ -23,6 +23,7 @@ const catalog={
  "TUN 服务已卸载": ["TUN service uninstalled","TUN サービスを削除しました","TUN 服務已移除"],
  "请先关闭 TUN 和网络保护": ["Turn off TUN and network protection first.","先に TUN とネットワーク保護を無効にしてください。","請先關閉 TUN 和網路保護"],
  "服务操作未完成，请确认 Windows 授权并检查安装包": ["Service setup failed. Check Windows approval and your installation files.","設定に失敗しました。Windows の承認とインストールファイルを確認してください。","服務操作未完成，請確認 Windows 授權並檢查安裝檔"],
+ "无法连接新版 TUN 服务，请点击 TUN 旁的齿轮并选择「修复服务」": ["Cannot connect to the updated TUN service. Click the gear next to TUN and select Repair Service.","新しい TUN サービスに接続できません。TUN 横の歯車から「サービスを修復」を選択してください。","無法連線至新版 TUN 服務，請點選 TUN 旁的齒輪並選擇「修復服務」"],
  "请在设置中安装或修复 TUN 服务": ["Install or repair the TUN service in Settings.","設定で TUN サービスをインストールまたは修復してください。","請在設定中安裝或修復 TUN 服務"],
  "前往设置": ["Open Settings","設定を開く","前往設定"],
  "重试": ["Retry","再試行","重試"],

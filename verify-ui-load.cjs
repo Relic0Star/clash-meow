@@ -117,6 +117,32 @@ async function free(){
    assert.deepEqual(overlap,{requests:6,maxOpen:2,overlapped:true,seen:3000,firstDone:true});
    assert.equal(await p.locator('.delay').filter({hasText:'测速中'}).count(),0);
    console.log('PASS slow tail overlaps next page with two streams and no duplicate nodes');
+   // The pinned selection is at position 2500 in batch order. Manually
+   // measure it before its page starts, then let the batch catch up.
+   const manual=await p.evaluate(async()=>{
+    const original=window.fetch,chosen=document.querySelector('.node.selected .delay');
+    let unblock,duplicates=0,calls=0;
+    const gate=new Promise(r=>unblock=r);
+    window.fetch=async(url,opts)=>{
+     if(String(url).includes('/delay?'))return Response.json({delay:17});
+     if(!String(url).endsWith('/api/ui/delays'))return original(url,opts);
+     const names=JSON.parse(opts.body);
+     if(names.includes(chosen.dataset.value))duplicates++;
+     if(++calls===1)await gate;
+     return new Response(names.map((_,i)=>JSON.stringify([i,36])+'\n').join(''));
+    };
+    try{
+     const batch=document.querySelector('#actions [data-action=batch]');
+     batch.click();chosen.click();
+     const end=performance.now()+5000;
+     while(chosen.textContent!=='17 ms'&&performance.now()<end)await new Promise(r=>setTimeout(r,5));
+     unblock();
+     while(batch.textContent.includes('停止')&&performance.now()<end)await new Promise(r=>setTimeout(r,5));
+     return {calls,duplicates,result:chosen.textContent};
+    }finally{unblock();window.fetch=original}
+   });
+   assert.deepEqual(manual,{calls:6,duplicates:0,result:'17 ms'});
+   console.log('PASS manually tested queued node keeps its result without a duplicate request');
    await p.evaluate(()=>{
     const original=window.fetch;
     window.fetch=(url,opts)=>{

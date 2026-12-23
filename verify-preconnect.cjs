@@ -1,5 +1,6 @@
 // node verify-preconnect.cjs <new release directory> [baseline directory]
 // --burst compares back-to-back dials with a preconnect-capable baseline.
+// --recovery compares a closing probe and a failed fresh dial with 0.1.24.
 // Real TLS on loopback. Delay the first TLS flight by 60 ms, then every
 // HTTP response by 20 ms. Never contact a subscription or public server.
 'use strict';
@@ -18,6 +19,9 @@ async function free() {
 }
 const median = times => Math.round([...times].sort((a,b)=>a-b)[Math.floor(times.length/2)]);
 const burst=process.argv.includes('--burst');
+const recovery=process.argv.includes('--recovery');
+const headers=process.argv.includes('--headers');
+const largeHead='HTTP/1.1 204 No Content\r\nX-Test: '+'a'.repeat(12*1024)+'\r\n\r\n';
 async function request(port) {
   const start = performance.now(), s = net.connect(port, local);
   s.setTimeout(3500, () => s.destroy(Error('request timeout')));
@@ -41,9 +45,10 @@ async function request(port) {
   } finally { s.destroy(); }
 }
 
-async function run(dir, type, enabled, expectSpare, credentials, cwd) {
+async function run(dir, type, enabled, expectSpare, credentials, cwd, control=false) {
   const clients = new Set(), used = new Set(), peers = new Set();
   let count = 0, requests = 0, child, fixtureError, logs = '', holdNext=false, held;
+  let closeProbe=false, rejectNext=false, slowNext=false;
   function track(s) {
     clients.add(s);
     s.on('error', () => s.destroy());
@@ -74,6 +79,12 @@ async function run(dir, type, enabled, expectSpare, credentials, cwd) {
       if (!/^(GET|HEAD) \/test /.test(buf.toString())) {fixtureError=Error("invalid request");return s.destroy();}
       requests++;
       buf = buf.subarray(end+4);
+      if(headers){s.write(largeHead);return}
+      if(closeProbe){
+        // A proxy can announce close but defer its FIN. Never issue a second HEAD.
+        if(requests===3)s.write('HTTP/1.1 204 No Content\r\nCoNNection: upgrade, Close\r\n\r\n');
+        return;
+      }
       setTimeout(() => { if (!s.destroyed) s.write('HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n'); },20);
     });
   });
@@ -81,6 +92,9 @@ async function run(dir, type, enabled, expectSpare, credentials, cwd) {
   const gate = net.createServer(s => {
     track(s);
     count++;
+    if(rejectNext){rejectNext=false;s.destroy();return}
+    const wait=headers?0:slowNext?150:60;
+    slowNext=false;
     if(holdNext){holdNext=false;held=s;return}
     setTimeout(() => {
       if (s.destroyed) return;
@@ -88,7 +102,7 @@ async function run(dir, type, enabled, expectSpare, credentials, cwd) {
       target.on('close',()=>s.destroy());
       s.on('close',()=>target.destroy());
       s.pipe(target).pipe(s);
-    },60);
+    },wait);
   });
   try {
     const port = await listen(gate), mixed = await free(), ctl = await free();
@@ -122,6 +136,64 @@ async function run(dir, type, enabled, expectSpare, credentials, cwd) {
     assert.ok(delay.ok && measurement.delay>0,JSON.stringify(measurement));
     assert.equal(requests,2,'both unified-delay HEADs reached fixture');
     assert.equal(count,before+1,'probe must open an independent socket');
+    if(headers){
+      const samples=[];
+      for(let round=0;round<3;round++){
+        const sent=requests,start=performance.now();
+        for(let i=0;i<12;i++)await Promise.all(Array.from({length:8},async()=>{
+          const res=await api('/proxies/Node/delay?timeout=2500&expected=204&url='+encodeURIComponent('http://test.invalid/test'));
+          assert(res.ok&&(await res.json()).delay>0);
+        }));
+        samples.push(Math.round(performance.now()-start));
+        assert.equal(requests-sent,192,'each unified test used two HEADs');
+      }
+      console.log(type,control?'baseline':'current','96 probes with 12 KiB header',{samples,median:median(samples)});
+      return;
+    }
+    if(recovery){
+      closeProbe=true;
+      const start=performance.now();
+      const check=await api('/proxies/Node/delay?timeout=1200&expected=204&url='+encodeURIComponent('http://test.invalid/test'));
+      const sample=await check.json(),elapsed=Math.round(performance.now()-start);
+      closeProbe=false;
+      const heads=requests-2;
+      assert(check.ok&&sample.delay>0);
+      const sent=requests;
+      slowNext=true;
+      await request(mixed);
+      assert.equal(slowNext,false);
+      rejectNext=true;
+      const rescued=await request(mixed).then(()=>true,()=>false);
+      assert.equal(rejectNext,false);
+      console.log(type,control?'baseline':'current',{elapsed,heads,rescued,delivered:requests-sent});
+      if(control){
+        assert.equal(heads,2);
+        assert.equal(rescued,false);
+        assert.equal(requests-sent,1);
+        return elapsed;
+      }
+      assert.equal(heads,1,'close response triggered a second HEAD');
+      assert(elapsed<600,'waited for a response on a closing connection');
+      assert(rescued,'failed foreground dial discarded a working spare');
+      assert.equal(requests-sent,2,'requests must arrive exactly once');
+      await request(mixed);
+      await sleep(120);
+      holdNext=true;
+      await request(mixed);
+      assert(held&&!held.destroyed);
+      rejectNext=true;
+      const failedAt=performance.now();
+      await assert.rejects(request(mixed));
+      const failedMs=Math.round(performance.now()-failedAt);
+      assert(failedMs<650,'failed foreground waited for the full spare timeout');
+      assert.equal(requests-sent,4,'failed dial must not replay an application request');
+      held.destroy();
+      await sleep(100);
+      await request(mixed);
+      assert.equal(requests-sent,5,'subsequent request recovered');
+      console.log('PASS stalled spare plus failed foreground, bounded wait in ms',failedMs);
+      return elapsed;
+    }
     if (burst) {
       const samples=[];
       for(let round=0;round<3;round++){
@@ -197,9 +269,20 @@ async function run(dir, type, enabled, expectSpare, credentials, cwd) {
     execFileSync(fs.existsSync(git)?git:'openssl',['req','-x509','-newkey','rsa:2048','-nodes',
       '-subj','/CN=localhost','-days','1','-keyout','key.pem','-out','cert.pem'],{cwd,windowsHide:true,stdio:'pipe'});
     const credentials = {key:fs.readFileSync(path.join(cwd,'key.pem')),cert:fs.readFileSync(path.join(cwd,'cert.pem'))};
-    const [current='clash-meow-windows-x64',baseline] = process.argv.slice(2).filter(x=>x!=='--burst');
+    const [current='clash-meow-windows-x64',baseline] = process.argv.slice(2).filter(x=>!x.startsWith('--'));
     for (const type of ['vless','trojan']) {
       const test = (dir,on,warm) => run(dir,type,on,warm,credentials,cwd);
+      if(headers){
+        if(baseline)await run(baseline,type,true,true,credentials,cwd,true);
+        await test(current,true,true);
+        continue;
+      }
+      if(recovery){
+        const before=baseline&&await run(baseline,type,true,true,credentials,cwd,true);
+        const after=await test(current,true,true);
+        if(before)assert(after<before/2,'probe did not finish promptly');
+        continue;
+      }
       if(burst){
         const before=baseline&&await test(baseline,true,true);
         const after=await test(current,true,true);

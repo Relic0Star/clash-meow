@@ -1185,6 +1185,9 @@ function resetTests(){
 }
 async function test(n){
  if(delays.get(n)===-1)return;
+ // A manual test takes ownership even when its page is still queued.
+ // Do not retest it when the batch catches up after the manual test ends.
+ batch?.queued.delete(n);
  const signal=probeSession.signal;
  singles.set(n,delays.get(n));
  showDelay(n,-1);
@@ -1192,7 +1195,9 @@ async function test(n){
  try{
   const result=await invoke('plugin:mihomo|delay_proxy_by_name',{proxyName:n,testUrl:'https://cp.cloudflare.com/generate_204',timeout:8000,signal});
   if(Number.isSafeInteger(result.delay)&&result.delay>=0)ms=result.delay;
- }catch{}
+ }catch(error){
+  if(error.status===409)ms=singles.get(n);
+ }
  if(!signal.aborted){singles.delete(n);showDelay(n,ms)}
 }
 async function testPage(job,names,refill){
@@ -1228,19 +1233,24 @@ async function testPage(job,names,refill){
 }
 function testAll(){
  if(batch)return stopBatch();
- const todo=[...new Set(members().filter(m=>m.kind!=='unresolved'&&canLocate(m.name)&&!singles.has(m.name)).map(m=>m.name))];
- if(!todo.length)return notice(tr('没有可测速的节点'));
- const job=batch={controller:new AbortController(),pending:new Map()};
+ const queued=new Set();
+ for(const m of members()){
+  if(m.kind!=='unresolved'&&canLocate(m.name)&&!singles.has(m.name))queued.add(m.name);
+ }
+ if(!queued.size)return notice(tr('没有可测速的节点'));
+ const job=batch={controller:new AbortController(),pending:new Map(),queued};
  paintBatch();
- let cursor=0,active=0,total=0;
- // Overlap only the tail of a slow page. The manager shares eight slots
- // across both streams, so a stalled node cannot idle the other seven.
+ let active=0,total=0;
+ // Allow two slow pages plus one draining the queue. Keep browser
+ // connections free for navigation and the stop/reload controls.
  function refill(){
-  if(batch!==job||active>=2||job.pending.size>=8)return;
-  while(cursor<todo.length){
-   const names=todo.slice(cursor,cursor+512).filter(n=>!singles.has(n));
-   cursor+=512;
-   if(!names.length)continue;
+  if(batch!==job||active>=3||job.pending.size>=8)return;
+  if(queued.size){
+   const names=[];
+   for(const name of queued){
+    names.push(name);queued.delete(name);
+    if(names.length===512)break;
+   }
    total+=names.length;active++;
    testPage(job,names,refill).then(()=>{
     active--;refill();

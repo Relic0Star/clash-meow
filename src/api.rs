@@ -2303,12 +2303,24 @@ struct DelayQuery {
     timeout: Option<u64>,
     expected: Option<String>,
 }
+
+// Register both single tests and batches before opening a controller request.
+// A change invalidates these receivers even if the node name stays the same.
+async fn probe_session(state: &AppState) -> Result<tokio::sync::watch::Receiver<()>, ApiError> {
+    let _guard = state
+        .config_change
+        .try_lock()
+        .map_err(|_| (StatusCode::CONFLICT, "正在应用配置，请稍后再操作".into()))?;
+    state.privacy.check_idle()?;
+    Ok(state.meow.lock().await.probe_session())
+}
+
 async fn core_proxy_delay(
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
     Query(q): Query<DelayQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    state.privacy.check_idle()?;
+    let mut session = probe_session(&state).await?;
     let encoded = encode_proxy_name(&name);
     let timeout = q.timeout.unwrap_or(5000);
     let url = q
@@ -2323,7 +2335,11 @@ async fn core_proxy_delay(
         &format!("/proxies/{encoded}/delay"),
     )
     .await?;
-    measure_delay(request, &url, timeout, q.expected).await
+    tokio::select! {
+        biased;
+        _ = session.changed() => Err((StatusCode::CONFLICT, "测速配置已变更".into())),
+        sample = measure_delay(request, &url, timeout, q.expected) => sample,
+    }
 }
 
 async fn measure_delay(
@@ -2375,7 +2391,6 @@ async fn batch_delays(
     if !privacy::local_origin(&headers, state.manager_port) {
         return Err((StatusCode::FORBIDDEN, "Invalid origin".into()));
     }
-    state.privacy.check_idle()?;
     if names.is_empty()
         || names.len() > 512
         || names
@@ -2385,15 +2400,7 @@ async fn batch_delays(
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid batch".into()));
     }
-    // Register before sending the first request. Never wait through a reload
-    // and then start probing names from the old subscription against the new one.
-    let mut session = {
-        let _guard = state
-            .config_change
-            .try_lock()
-            .map_err(|_| (StatusCode::CONFLICT, "正在应用配置，请稍后再操作".into()))?;
-        state.meow.lock().await.probe_session()
-    };
+    let mut session = probe_session(&state).await?;
     let state = Arc::new(state);
     let results = stream::iter(names.into_iter().enumerate())
         .map(move |(index, name)| {

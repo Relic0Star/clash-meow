@@ -1,6 +1,6 @@
 [package]
 name = "clash-meow"
-version = "0.1.24"
+version = "0.1.26"
 edition = "2021"
 publish = false
 
@@ -45,14 +45,14 @@ wry = { version = "0.46", features = ["protocol"] }
 tao = "0.30"
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8.1"
-windows-sys = {version="0.61",features=["Win32_Foundation","Win32_Security","Win32_Security_Authorization","Win32_Storage_FileSystem","Win32_System_Threading","Win32_System_Pipes","Win32_System_JobObjects","Win32_System_Registry","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
+windows-sys = {version="0.61",features=["Win32_Foundation","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Security","Win32_Security_Authorization","Win32_Storage_FileSystem","Win32_System_Threading","Win32_System_Pipes","Win32_System_JobObjects","Win32_System_Registry","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}
 winreg = "0.56"
 libloading = "0.8"
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_System_Rpc", "Win32_Security", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [package.metadata.bundle]
 name = "Clash Meow"
-version = "0.1.24"
+version = "0.1.26"
 identifier = "com.clashmeow.app"
 short_description = "A Clash-compatible proxy tool"
 long_description = """
@@ -63,7 +63,7 @@ It supports various proxy protocols and provides comprehensive rule-based traffi
 [package.metadata.bundle.windows]
 license = "LICENSE"
 icon = "icon.ico"
-version = "0.1.24"
+version = "0.1.26"
 manufacturer = "Clash Meow Team"
 publisher_url = "https://github.com/Relic0Star/clash-meow"
 

@@ -1647,6 +1647,7 @@ dependencies = [
  "hmac",
  "ipnet",
  "libc",
+ "libloading 0.8.9",
  "meow-anytls",
  "meow-common",
  "meow-config",
@@ -1682,6 +1683,7 @@ dependencies = [
  "tracing-subscriber",
  "tun-rs",
  "windows-sys 0.60.2",
+ "winreg",
  "x25519-dalek",
 ]
 

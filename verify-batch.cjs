@@ -11,7 +11,9 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('nod
 const net=require('node:net'),{spawn}=require('node:child_process'),{once}=require('node:events');
 const {chromium}=require('playwright'), sleep=require('node:timers/promises').setTimeout;
 const host='127.0.0.1';
-const tail=process.argv.includes('--tail');
+// --long-tail compares v0.1.24 when pages one and two each have a straggler.
+const longTail=process.argv.includes('--long-tail');
+const tail=longTail||process.argv.includes('--tail');
 const upstream=process.argv.find(a=>a.startsWith('--live-proxy='));
 const upstreamPort=upstream && Number(upstream.slice('--live-proxy='.length));
 if(upstream)assert(process.argv.includes('--live')&&Number.isInteger(upstreamPort)&&upstreamPort>0&&upstreamPort<=65535);
@@ -22,10 +24,12 @@ async function check(browser,dir,old){
  const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'meow-batch-'));
  let active=0,peak=0,total=0,invalid=0,app,page,owned=false,live=false,overlap=0;
  const sockets=new Set();
+ let holdSingle=false,heldSingle;
  const stub=net.createServer(s=>{
   sockets.add(s);s.on('error',()=>{});s.on('close',()=>sockets.delete(s));
   s.once('data',data=>{
    if(!data.toString().startsWith('CONNECT cp.cloudflare.com:443 ')){invalid++;s.destroy();return}
+   if(holdSingle){holdSingle=false;heldSingle=s;return}
    if(live){
     const remote=net.connect(upstreamPort||443,upstreamPort?host:'cp.cloudflare.com',()=>{
      if(upstreamPort)remote.write(data);
@@ -37,15 +41,15 @@ async function check(browser,dir,old){
     return;
    }
    const position=total%names.length+1;
-   if(tail&&position===513&&active>0)overlap++;
+   if(longTail?position===1025&&active>=2:tail&&position===513&&active>0)overlap++;
    total++;peak=Math.max(peak,++active);
-   const wait=tail?(position>=512?500:2):90;
+   const wait=longTail?(position%512===0?1200:position>1024?800:2):tail?(position>=512?500:2):90;
    setTimeout(()=>{active--;s.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')},wait);
   });
  });
  const port=await listen(stub),mixed=await free(),ctl=await free(),manager=await free();
  const origin='http://'+host+':'+manager, config=path.join(cwd,'config.yaml');
- const names=Array.from({length:tail?519:48},(_,i)=>'Node + 测试 '+i);
+ const names=Array.from({length:longTail?1030:tail?519:48},(_,i)=>'Node + 测试 '+i);
  const api=(route,opts)=>fetch(origin+'/api/'+route,{signal:AbortSignal.timeout(4000),...opts});
  try{
   const profile=group=>JSON.stringify({'mixed-port':mixed,'external-controller':host+':'+ctl,mode:'rule',
@@ -67,7 +71,7 @@ async function check(browser,dir,old){
   page.on('request',r=>{if(/\/api\/(ui\/delays|core\/proxies\/.*\/delay\?)/.test(r.url()))calls++});
   await page.goto(origin);await page.waitForSelector('.node.selected');
   await page.locator('nav [data-action=nodes]').click();
-  if(tail)for(let i=0;i<2;i++)await page.locator('#list [data-action=more]').click();
+  if(tail)for(let i=200;i<names.length;i+=200)await page.locator('#list [data-action=more]').click();
   await page.waitForFunction(n=>document.querySelectorAll('#list .delay').length===n,names.length);
   const button=page.locator('#actions [data-action=batch]');
   const times=[];
@@ -78,13 +82,13 @@ async function check(browser,dir,old){
     !document.querySelector('#actions [data-action=batch]').textContent.includes('停止'),names.length);
    times.push(Math.round(performance.now()-start));
    assert.equal(total-prior,names.length);assert.equal(invalid,0);
-   assert.equal(await page.locator('#list .delay').filter({hasText:old?'超时':'测试失败'}).count(),names.length);
+   assert.equal(await page.locator('#list .delay').filter({hasText:old&&!longTail?'超时':'测试失败'}).count(),names.length);
    await page.evaluate(()=>document.querySelector('#toast').hidden=true);
   }
   const median=[...times].sort((a,b)=>a-b)[1];
   console.log(old?'baseline':'current',{times,median,peak,calls,overlap});
   if(tail){
-   assert.equal(calls,6);assert.equal(peak,8);assert.equal(overlap,old?0:3);
+   assert.equal(calls,longTail?9:6);assert.equal(peak,8);assert.equal(overlap,old?0:3);
    return median;
   }
   assert.equal(calls,old?144:3);assert.equal(peak,old?4:8);
@@ -124,12 +128,19 @@ async function check(browser,dir,old){
     body:JSON.stringify({name:'second',content:profile('Other')})});
    assert(second.ok);
    const uid=(await second.json()).id.id;
+   holdSingle=true;
+   const single=api('core/proxies/'+encodeURIComponent(names[0])+'/delay?url='+encodeURIComponent('https://cp.cloudflare.com/generate_204'));
+   for(let i=0;i<100&&!heldSingle;i++)await sleep(10);
+   assert(heldSingle,'single probe reached the original route');
    const start=total,oldStream=await post(names);
    assert(oldStream.ok);
    for(let i=0;i<100&&total===start;i++)await sleep(5);
    assert(total>start);
    const switched=await api('profiles/'+uid+'/activate',{method:'POST'});
    assert(switched.ok);await oldStream.text();await sleep(150);
+   assert.equal((await single).status,409,'single probe survived a subscription switch');
+   heldSingle.destroy();
+   console.log('PASS in-flight manual test cancelled across a route change');
    assert(total-start<names.length,'stale probes continued after route swap');
    assert((await (await api('core/proxies')).json()).proxies.Other);
    assert.equal((await (await post([names[0]])).text()).trim(),'[0,0,"failed"]');
@@ -159,6 +170,6 @@ async function check(browser,dir,old){
   const [dir,baseline]=process.argv.slice(2).filter(a=>!a.startsWith('--'));
   const old=baseline&&await check(browser,baseline,true);
   const current=await check(browser,dir||'clash-meow-windows-x64',false);
-  if(old)assert(current<old*0.8);
+  if(old)assert(current<old*(longTail?0.9:0.8));
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

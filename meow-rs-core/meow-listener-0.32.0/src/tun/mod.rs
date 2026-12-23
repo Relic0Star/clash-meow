@@ -906,11 +906,8 @@ impl TunListener {
         };
 
         // When dns-hijack is on and we're in fake-IP mode, point the OS
-        // resolver at the loopback DNS server.  The backup + set calls into
-        // PowerShell (Get-DnsClientServerAddress / Set-DnsClientServerAddress)
-        // which can take tens of seconds on Windows, so run them on a
-        // blocking thread. The outer TUN_STARTUP_TIMEOUT guards the overall
-        // startup.
+        // resolver at the loopback DNS server. Run synchronous platform
+        // configuration away from the async network workers.
         let _dns_guard = if cfg.dns_hijack && cfg.auto_route {
             let t_dns = Instant::now();
             let guard = match fake_ip_gateway {
@@ -925,6 +922,10 @@ impl TunListener {
                         })?;
                     let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
                     let dns_active = g.is_some();
+                    #[cfg(target_os = "windows")]
+                    if !dns_active {
+                        return Err(io::Error::other("Windows DNS guard setup failed").into());
+                    }
                     info!("dns-guard setup took {dns_ms:.0}ms (active: {dns_active})");
                     g
                 }

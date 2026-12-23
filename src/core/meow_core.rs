@@ -18,6 +18,15 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const MAX_LOG_LINES: usize = 2000;
 const MAX_LOG_BYTES: u64 = 8192;
 
+// The supervisor also owns cleanup. TerminateProcess, service cancellation
+// and startup failures can bypass the listener's Drop implementation.
+#[cfg(windows)]
+pub(crate) fn recover_dns(pid: Option<u32>) {
+    if let Err(error) = crate::dns_recovery::recover(pid) {
+        eprintln!("Clash Meow: DNS 恢复尚未完成，保留原配置以便重试：{error}");
+    }
+}
+
 // A live controller alone does not prove that Meow bound its proxy listeners.
 // The kernel can continue with a failed listener. Check local TCP endpoints
 // before spawning it and never use another process's controller as readiness.
@@ -193,6 +202,8 @@ impl MeowCore {
                 self.state = Status::Running;
                 return Ok(());
             }
+            #[cfg(windows)]
+            recover_dns(Some(child.id()));
             self.child = None;
         }
         self.cancel_probes();
@@ -262,10 +273,10 @@ impl MeowCore {
             })?;
         let logs = Arc::clone(&self.logs);
         if let Some(stdout) = child.stdout.take() {
-            spawn_log_reader("stdout", stdout, Arc::clone(&logs));
+            spawn_log_reader("stdout", stdout, Arc::clone(&logs), on_core_exit(&child));
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_log_reader("stderr", stderr, logs);
+            spawn_log_reader("stderr", stderr, logs, || {});
         }
         self.path = Some(path);
         self.child = Some(child);
@@ -292,6 +303,8 @@ impl MeowCore {
                     .wait()
                     .map_err(|e| anyhow::anyhow!("等待 meow 退出失败：{e}"))?;
             }
+            #[cfg(windows)]
+            recover_dns(Some(child.id()));
             self.child = None;
         }
         self.last_error = None;
@@ -311,6 +324,8 @@ impl MeowCore {
             match child.try_wait() {
                 Ok(None) => Status::Running,
                 Ok(Some(exit)) => {
+                    #[cfg(windows)]
+                    recover_dns(Some(child.id()));
                     self.child = None;
                     self.controller = None;
                     self.runtime_file = None;
@@ -390,10 +405,38 @@ fn read_log_line(reader: &mut impl BufRead, pending: &mut Vec<u8>) -> std::io::R
     Ok(n)
 }
 
+// The tray can run without WebView polling status. Reuse the stdout reader
+// after EOF, and verify process termination before touching its DNS records.
+fn on_core_exit(_child: &Child) -> impl FnOnce() + Send + 'static {
+    #[cfg(windows)]
+    let process = {
+        use std::os::windows::io::AsHandle;
+        (_child.id(), _child.as_handle().try_clone_to_owned())
+    };
+    move || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::WAIT_OBJECT_0,
+                System::Threading::{WaitForSingleObject, INFINITE},
+            };
+            if let (pid, Ok(handle)) = process {
+                // SAFETY: the cloned process handle stays owned for the wait.
+                if unsafe { WaitForSingleObject(handle.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0
+                {
+                    recover_dns(Some(pid));
+                }
+            }
+        }
+    }
+}
+
 fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     stream: &'static str,
     reader: R,
     logs: Arc<Mutex<LogBuffer>>,
+    on_end: impl FnOnce() + Send + 'static,
 ) {
     thread::spawn(move || {
         let mut reader = BufReader::new(reader);
@@ -412,6 +455,7 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
                 }
             }
         }
+        on_end();
     });
 }
 
@@ -425,6 +469,8 @@ impl Drop for MeowCore {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(windows)]
+            recover_dns(Some(child.id()));
         }
     }
 }
@@ -439,6 +485,112 @@ pub enum Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "Requires administrator access and the pinned wintun.dll beside the test executable"]
+    async fn dns_recovery_on_disposable_adapter() {
+        use crate::dns_recovery::{journal, recover, Adapter};
+        use windows::Win32::NetworkManagement::IpHelper::{
+            ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid,
+        };
+        let reservation = Arc::new(crate::wintun::Reservation::default());
+        let name = format!("MeowDnsTest{}", std::process::id());
+        let exe = std::env::current_exe().unwrap();
+        let index = reservation
+            .ensure(name.clone(), exe.with_file_name("wintun.dll"))
+            .await
+            .unwrap();
+        let mut luid = Default::default();
+        let mut guid = Default::default();
+        unsafe {
+            ConvertInterfaceIndexToLuid(index, &mut luid).ok().unwrap();
+            ConvertInterfaceLuidToGuid(&luid, &mut guid).ok().unwrap();
+        }
+        assert_eq!(reservation.owned_index(&name), Some(index));
+        let v4 = Adapter {
+            id: guid.to_u128(),
+            v6: false,
+        };
+        let v6 = Adapter { v6: true, ..v4 };
+        let key = journal().unwrap();
+        for adapter in [v4, v6] {
+            assert!(key.get_raw_value(adapter.name()).is_err());
+        }
+        struct Cleanup([Adapter; 2]);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for a in self.0 {
+                    let _ = journal().unwrap().delete_value(a.name());
+                }
+            }
+        }
+        let cleanup = Cleanup([v4, v6]);
+        for (original, external_edit) in [("", false), ("192.0.2.1,192.0.2.2", false), ("", true)] {
+            let mut core = MeowCore::new();
+            // An isolated idle child gives the supervisor a real Windows process handle.
+            core.child = Some(
+                Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Start-Sleep -Seconds 60",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let pid = core.child.as_ref().unwrap().id();
+            v4.write(original).unwrap();
+            v6.write("2001:db8::1").unwrap();
+            for adapter in [v4, v6] {
+                let previous = adapter.read().unwrap();
+                key.set_value(adapter.name(), &format!("{pid}:0|{previous}"))
+                    .unwrap();
+                adapter.write(adapter.loopback()).unwrap();
+            }
+            recover(Some(pid)).unwrap();
+            assert_eq!(v4.read().unwrap(), v4.loopback());
+            assert_eq!(v6.read().unwrap(), v6.loopback());
+            if external_edit {
+                v4.write("192.0.2.3").unwrap();
+            }
+            if original.is_empty() && !external_edit {
+                let child = core.child.as_mut().unwrap();
+                let output = child.stdout.take().unwrap();
+                spawn_log_reader(
+                    "stdout",
+                    output,
+                    Arc::clone(&core.logs),
+                    on_core_exit(child),
+                );
+                child.kill().unwrap();
+                // No status(), stop() or UI calls while waiting for recovery.
+                for _ in 0..100 {
+                    if key.get_raw_value(v4.name()).is_err()
+                        && key.get_raw_value(v6.name()).is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            } else {
+                core.stop().await.unwrap();
+            }
+            assert_eq!(
+                v4.read().unwrap(),
+                if external_edit { "192.0.2.3" } else { original }
+            );
+            assert_eq!(v6.read().unwrap(), "2001:db8::1");
+            for adapter in [v4, v6] {
+                assert!(key.get_raw_value(adapter.name()).is_err());
+            }
+        }
+        drop(cleanup);
+        reservation.release().await;
+    }
 
     #[test]
     fn long_lines_are_bounded_without_losing_the_next_entry() {

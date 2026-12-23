@@ -75,6 +75,8 @@ pub(super) fn eligible(
 }
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(3);
+// Only after a failed fresh dial. Never delay a successful foreground dial.
+const RECOVERY_LIMIT: Duration = Duration::from_millis(250);
 const IDLE_LIMIT: Duration = Duration::from_secs(4);
 static CAPACITY: Semaphore = Semaphore::const_new(4);
 
@@ -187,13 +189,32 @@ impl Slot {
         let mut fresh = Box::pin(fresh);
         // A ready spare wins without polling fresh. When both are in flight,
         // hand the pinned, partially completed dial to the next request.
-        let changed = tokio::select! {
+        let failure = tokio::select! {
             biased;
-            changed = published.changed() => changed,
-            result = &mut fresh => return result,
+            changed = published.changed() => {
+                if changed.is_err() {
+                    return fresh.await;
+                }
+                None
+            }
+            result = &mut fresh => match result {
+                Ok(connected) => return Ok(connected),
+                Err(error) => {
+                    // An in-flight spare may still work after a transient reset.
+                    // Never poll the completed foreground future a second time.
+                    let until = deadline.min(Instant::now() + RECOVERY_LIMIT);
+                    if !matches!(tokio::time::timeout_at(until, published.changed()).await, Ok(Ok(()))) {
+                        return Err(error);
+                    }
+                    Some(error)
+                }
+            },
         };
-        let Some(ready) = changed.ok().and_then(|_| self.take_ready(&published)) else {
-            return fresh.await;
+        let Some(ready) = self.take_ready(&published) else {
+            return match failure {
+                Some(error) => Err(error),
+                None => fresh.await,
+            };
         };
         let mut slot = self.0.lock();
         // A session reset between checkout and refill must win. Reuse the
@@ -202,9 +223,14 @@ impl Slot {
             .as_ref()
             .is_some_and(|job| published.same_channel(&job.published))
         {
-            *slot = Some(Self::spawn(ready.permit, deadline, async move {
-                spare(fresh.await)
-            }));
+            *slot = if failure.is_some() {
+                // Avoid another speculative dial while the endpoint is failing.
+                None
+            } else {
+                Some(Self::spawn(ready.permit, deadline, async move {
+                    spare(fresh.await)
+                }))
+            };
         }
         Ok(Connected {
             stream: ready.stream,

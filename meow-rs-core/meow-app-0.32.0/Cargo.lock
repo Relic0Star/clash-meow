@@ -2346,6 +2346,7 @@ dependencies = [
  "futures",
  "ipnet",
  "libc",
+ "libloading 0.8.9",
  "meow-anytls",
  "meow-common",
  "meow-config",
@@ -2373,6 +2374,7 @@ dependencies = [
  "tracing",
  "tun-rs",
  "windows-sys 0.60.2",
+ "winreg",
 ]
 
 [[package]]
