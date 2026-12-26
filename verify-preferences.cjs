@@ -40,6 +40,10 @@ async function freePort(){
   await start();
   const invalid=await fetch(origin+'/api/language',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify('invalid')});
   assert.equal(invalid.status,422);
+  const startupUrl=origin+'/api/autostart';
+  const rejected=await fetch(startupUrl,{method:'PUT',headers:{'content-type':'application/json',origin:'https://example.invalid'},body:'false'});
+  assert.equal(rejected.status,403);
+  assert.equal((await fetch(startupUrl,{method:'PUT',headers:{'content-type':'application/json',origin},body:'{"path":"other.exe"}'})).status,422);
   if(process.argv.includes('--live')){
    const response=await api('/api/updates/check',null);
    const raw=await response.text();console.log('GitHub response',response.status,raw.slice(0,150));
@@ -77,6 +81,22 @@ async function freePort(){
   await screenshot('new-version');
   await go('snooze');assert.ok(await p.locator('#updateBanner').isHidden());
   await go('settings');assert.equal(await p.locator('.preferences [data-action=release]').isVisible(),true);
+  const startup=p.locator('[data-action=autostart]');
+  const initial=(await (await api('/api/ui/settings')).json()).autostart;
+  assert.equal(typeof initial,'boolean');
+  assert.equal(await startup.getAttribute('aria-checked'),String(initial));
+  let toggles=0;
+  await p.route('**/api/autostart',async route=>{
+   assert.equal(route.request().method(),'PUT');
+   assert.equal(route.request().headers().origin,origin);
+   const enabled=route.request().postDataJSON();
+   assert.equal(enabled,++toggles===1?!initial:initial);
+   return route.fulfill({json:enabled});
+  });
+  await go('autostart');assert.equal(await startup.getAttribute('aria-checked'),String(!initial));
+  await go('autostart');assert.equal(await startup.getAttribute('aria-checked'),String(initial));
+  assert.equal(toggles,2);
+  console.log('PASS startup setting, local origin, strict input and simulated toggles');
   await go('release');await p.waitForTimeout(150);assert.equal(opens,1);
   assert.equal(await p.innerText('[data-action=repository]'),'前往github仓库');
   assert.equal(await p.locator('[data-action=repository] svg path').count(),1);
@@ -126,6 +146,30 @@ async function freePort(){
      await screenshot(code+'-profiles');await go('import');await go('cancel')
     }
     if(a==='apps'){await go('appMode');await screenshot(code+'-apps')}
+    if(a==='rules'&&code==='en'){
+     const values=()=>p.locator('.customRule strong').allTextContents();
+     const saved=async()=>{await p.waitForSelector('body:not(.switching):not(.pending)',{state:'attached'});await wait()};
+     const submit=async()=>{await p.locator('#confirm').click();await saved()};
+     await go('ruleAdd');await p.fill('#ruleInput input','bad,DIRECT');await submit();
+     await p.waitForSelector('#modal[open] #ruleError:not(:empty)');
+     assert.equal(await p.inputValue('#ruleInput input'),'bad,DIRECT');assert.deepEqual(await values(),[]);
+     await p.fill('#ruleInput input','*.Example.com');await submit();
+     assert.deepEqual(await values(),['example.com']);
+     await go('ruleAdd');await p.selectOption('#ruleKind','PROCESS-NAME');
+     await p.waitForSelector('#ruleApps option',{state:'attached'});
+     await p.fill('#ruleInput input','CURL.exe');await p.selectOption('#ruleTarget','REJECT');await submit();
+     assert.deepEqual(await values(),['example.com','curl.exe']);
+     await go('ruleDown');await saved();assert.deepEqual(await values(),['curl.exe','example.com']);
+     await go('ruleToggle');await saved();assert.equal(await p.locator('[data-action=ruleToggle]').first().getAttribute('aria-checked'),'false');
+     await go('ruleEdit');await p.fill('#ruleInput input','node.exe');await submit();
+     assert.deepEqual(await values(),['node.exe','example.com']);await screenshot('rules');
+     await go('ruleDelete');await submit();await go('ruleDelete');await submit();assert.deepEqual(await values(),[]);
+    }
+    if(a==='rules'&&code==='zh-CN'){
+     await go('ruleAdd');await p.fill('#ruleInput input','example.org');await p.selectOption('#ruleTarget','REJECT');
+     await p.locator('#confirm').click();await p.waitForSelector('.customRule');
+     await p.waitForSelector('body:not(.pending):not(.switching)',{state:'attached'});
+    }
    }
   }
   mode='download';await go('checkVersion');
@@ -159,6 +203,9 @@ async function freePort(){
   assert.match(await p.innerText('#acceleratorHint'),/本地代理端口/);await screenshot('priority');
   await lang('ja');await p.goto('about:blank');await stop();await start();
   await p.goto(origin);await wait();
+  assert.equal((await (await api('/api/custom-rules')).json()).rules[0].value,'example.org');
+  await p.waitForFunction(async()=>{const r=await fetch('/api/core/rules');return r.ok&&(await r.json()).rules.some(x=>x.payload==='example.org'&&x.proxy==='REJECT')});
+  console.log('PASS custom rule editor, reorder, switch, delete and cold restart');
   assert.equal(await p.inputValue('#acceleratorMode'),'always');
   assert(await p.isDisabled('#tunSwitch'));
   await priority('off');assert(!await p.isDisabled('#tunSwitch'));

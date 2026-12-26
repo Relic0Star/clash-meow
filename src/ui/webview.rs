@@ -85,7 +85,7 @@ fn restore(page: &mut Option<Page>, window: &Window, port: u16) {
     }
 }
 
-pub fn run(port: u16) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(port: u16, start_in_tray: bool) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     let mut event_loop =
         tao::event_loop::EventLoopBuilder::<tray::UserEvent>::with_user_event().build();
@@ -106,8 +106,16 @@ pub fn run(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         .with_min_inner_size(tao::dpi::LogicalSize::new(980.0, 640.0));
     #[cfg(windows)]
     let builder = tray::window_icons(builder)?;
-    let window = builder.build(&event_loop)?;
-    let mut page = Some(open(&window, port)?);
+    #[cfg(windows)]
+    let hidden = start_in_tray && tray.as_ref().is_some_and(|t| t.available());
+    #[cfg(not(windows))]
+    let hidden = false;
+    let window = builder.with_visible(!hidden).build(&event_loop)?;
+    let mut page = if hidden {
+        None
+    } else {
+        Some(open(&window, port)?)
+    };
     #[cfg(windows)]
     let mut taskbar_restore = false;
 

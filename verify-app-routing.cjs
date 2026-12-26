@@ -5,7 +5,7 @@ const assert=require('node:assert/strict'),sleep=require('node:timers/promises')
 let origin;
 const dir=path.resolve(process.argv[2]||'clash-meow-windows-x64');
 const api=async(p,method='GET',v)=>{
- const r=await fetch(origin+p,{method,headers:v?{'Content-Type':'application/json'}:{},body:v&&JSON.stringify(v),signal:AbortSignal.timeout(35000)});
+ const r=await fetch(origin+p,{method,headers:v?{'Content-Type':'application/json',Origin:origin}:{},body:v&&JSON.stringify(v),signal:AbortSignal.timeout(35000)});
  const text=await r.text();if(!r.ok)throw Error(p+' '+r.status+' '+text.slice(0,320));return text?JSON.parse(text):null;
 };
 const listening=async server=>{server.listen(0,'127.0.0.1');await once(server,'listening');return server.address().port};
@@ -27,8 +27,8 @@ const route=(mode,whitelist=['CURL.exe'],blacklist=['curl.exe'])=>api('/api/app-
  const file=path.join(cwd,'config.yaml');fs.writeFileSync(file,fixture);
  const proc=spawn(path.join(dir,'clash-meow.exe'),['--headless','--api-port',String(managerPort),'--config',file],{cwd,windowsHide:true,env:{...process.env,LOCALAPPDATA:cwd}});
  const url='http://127.0.0.1:'+port+'/';
- const curl=()=>new Promise((yes,no)=>execFile('curl.exe',['--max-time','5','--noproxy','','--proxy','http://127.0.0.1:'+mixed,'-sS',url],{windowsHide:true},(err,out)=>err?no(err):yes(out)));
- const node=()=>new Promise((yes,no)=>http.get({host:'127.0.0.1',port:mixed,path:url,headers:{Host:'127.0.0.1:'+port},agent:false,signal:AbortSignal.timeout(5000)},r=>{
+ const curl=(dest=url)=>new Promise((yes,no)=>execFile('curl.exe',['--disable','--max-time','5','--noproxy','','--proxy','http://127.0.0.1:'+mixed,'-fsS',dest],{windowsHide:true},(err,out)=>err?no(err):yes(out)));
+ const node=(dest=url)=>new Promise((yes,no)=>http.get({host:'127.0.0.1',port:mixed,path:dest,headers:{Host:new URL(dest).host},agent:false,signal:AbortSignal.timeout(5000)},r=>{
   let data='';r.on('data',d=>data+=d);r.on('end',()=>yes(data));
  }).on('error',no));
  async function expect(label,a,b){const actual=[await curl(),await node()];console.log(label,actual.join(' / '));assert.deepEqual(actual,[a,b])}
@@ -80,6 +80,35 @@ const route=(mode,whitelist=['CURL.exe'],blacklist=['curl.exe'])=>api('/api/app-
   assert.ok((await api('/api/running-apps')).includes('node.exe'));
   const base=fs.readFileSync(file,'utf8');
   await expect('off','PROXY','PROXY');
+  const custom=(...rows)=>api('/api/custom-rules','PUT',rows);
+  const rule=(kind,value,target='DIRECT')=>({kind,value,target,enabled:true});
+  const processRule=rule('PROCESS-NAME','CURL.exe'),tcp=rule('NETWORK','tcp'),byPort=rule('DST-PORT',String(port),'LocalTest');
+  assert.equal((await fetch(origin+'/api/custom-rules',{method:'PUT',headers:{'Content-Type':'application/json'},body:'[]'})).status,403);
+  await custom(processRule);await expect('custom process','DIRECT','PROXY');
+  await api('/api/core/reload','POST');await expect('custom reload','DIRECT','PROXY');
+  await route('blacklist',[],['node.exe']);await expect('apps + custom','DIRECT','DIRECT');
+  await route('off');await expect('preserve custom','DIRECT','PROXY');
+  await api('/api/ui/settings','PATCH',{mode:'global'});
+  await api('/api/core/groups/GLOBAL/select','PUT',{name:'LocalTest'});
+  await expect('suspend in global','PROXY','PROXY');
+  await api('/api/ui/settings','PATCH',{mode:'rule'});await expect('resume rules','DIRECT','PROXY');
+  await custom(byPort,tcp);await expect('port before network','PROXY','PROXY');
+  await custom(tcp,byPort);await expect('network before port','DIRECT','DIRECT');
+  await custom({...tcp,enabled:false},byPort);await expect('disabled network','PROXY','PROXY');
+  await custom(rule('IP-CIDR','127.0.0.1'));await expect('literal IP','DIRECT','DIRECT');
+  await assert.rejects(custom(rule('DOMAIN','bad,DIRECT')),/400/);
+  await assert.rejects(custom(rule('NETWORK','tcp','Unknown')),/400/);
+  await expect('invalid edit rollback','DIRECT','DIRECT');
+  await custom(rule('IP-CIDR','::1','LocalTest'),rule('NETWORK','TCP','REJECT'));
+  assert.equal(await node('http://[::1]/'),'PROXY');
+  await assert.rejects(curl());console.log('IPv6 + REJECT passed');
+  for(const [type,value] of [['DOMAIN','www.fixture.invalid'],['DOMAIN-SUFFIX','*.fixture.invalid'],['DOMAIN-KEYWORD','fixture']]){
+   await custom(rule(type,value,'Pick'),rule('NETWORK','TCP','REJECT'));
+   assert.equal(await curl('http://www.fixture.invalid/'),'PROXY',type);
+   await assert.rejects(curl());console.log(type,'+ REJECT passed');
+  }
+  await custom();await expect('clear custom','PROXY','PROXY');
+  assert.equal(fs.readFileSync(file,'utf8'),base);
   const priority=mode=>api('/api/core/accelerator','PUT',{mode});
   await priority('always');
   await expect('explicit local port while yielding','PROXY','PROXY');
@@ -105,7 +134,12 @@ const route=(mode,whitelist=['CURL.exe'],blacklist=['curl.exe'])=>api('/api/app-
   assert.equal(fs.readFileSync(file,'utf8'),base);
   await api('/api/core/reload','POST');await expect('restart','DIRECT','PROXY');
   const other=await api('/api/profiles','POST',{name:'Second profile',content:fixture.replaceAll('Pick','Other')});
+  await custom(rule('NETWORK','TCP','Pick'),tcp);
+  await expect('application overrides custom','DIRECT','PROXY');
   await api('/api/profiles/'+encodeURIComponent(other.id.id)+'/activate','POST');
+  await expect('missing group skipped','DIRECT','DIRECT');
+  assert.equal((await api('/api/custom-rules')).rules[0].target,'Pick');
+  await custom();
   await expect('profile switch','DIRECT','PROXY');
   assert.deepEqual((await api('/v1/config')).rules,['MATCH,Other']);
   await route('whitelist',[]);await expect('empty whitelist','DIRECT','DIRECT');

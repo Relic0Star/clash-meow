@@ -33,6 +33,10 @@ pub struct Args {
     #[arg(long)]
     pub headless: bool,
 
+    /// Start in the notification area without loading WebView2.
+    #[arg(long, conflicts_with = "headless")]
+    pub tray: bool,
+
     /// Override the loopback management port for an isolated instance.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub api_port: Option<u16>,

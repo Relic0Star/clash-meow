@@ -1,7 +1,7 @@
 #requires -Version 7.4
 # Real packaged desktop, disposable profile and loopback CONNECT server.
 # Never send a window command without checking its owner against our own PID.
-param([Parameter(Mandatory)][string]$Directory)
+param([Parameter(Mandatory)][string]$Directory,[switch]$TrayStart)
 $ErrorActionPreference='Stop'
 $source=(Resolve-Path -LiteralPath $Directory).Path
 $work=Join-Path ([IO.Path]::GetTempPath()) ('clash-meow-webview-'+[guid]::NewGuid().ToString('N'))
@@ -80,8 +80,20 @@ try{
  @{'mixed-port'=$mixed;'external-controller'="127.0.0.1:$controller";mode='rule';tun=@{enable=$false;'auto-route'=$false};proxies=@();rules=@('MATCH,DIRECT')}|ConvertTo-Json -Depth 6|Set-Content -LiteralPath "$work\config.yaml" -Encoding utf8
  $ports[0..2]|ForEach-Object {$_.Stop()}
  $envs=@{LOCALAPPDATA=$work;CLASH_MEOW_RESTORE_PROXY=$null;CLASH_MEOW_OLD_IMAGE=$null;WEBVIEW2_USER_DATA_FOLDER=$null}
- $app=Start-Process -WindowStyle Hidden -FilePath "$work\clash-meow.exe" -WorkingDirectory $work -ArgumentList "--api-port $manager" -Environment $envs -PassThru
+ $launch="--api-port $manager"
+ if($TrayStart){$launch+=' --tray'}
+ $app=Start-Process -WindowStyle Hidden -FilePath "$work\clash-meow.exe" -WorkingDirectory $work -ArgumentList $launch -Environment $envs -PassThru
  $paint="$work\data\language.json"
+ if($TrayStart){
+  Wait-MeowCondition { [MeowWindowCheck]::Find($app.Id,'ClashMeowTrayWindow') -and [MeowWindowCheck]::Find($app.Id,'Clash Meow') } 'tray launch'
+  Wait-MeowCondition { try { (Invoke-RestMethod "http://127.0.0.1:$manager/api/ui/runtime" -NoProxy -TimeoutSec 2).healthy } catch { $false } } 'background core'
+  $main=[MeowWindowCheck]::Find($app.Id,'Clash Meow')
+  if([MeowWindowCheck]::IsWindowVisible($main) -or [MeowWindowCheck]::Views($main) -or @(Get-MeowBrowserProcesses).Count -or (Test-Path $paint)){throw 'Tray launch loaded the UI'}
+  $second=Start-Process -WindowStyle Hidden -FilePath "$work\clash-meow.exe" -WorkingDirectory $work -ArgumentList "--api-port $manager" -Environment $envs -PassThru
+  if(!$second.WaitForExit(8000) -or $second.ExitCode -ne 0){throw 'Second launch failed'}
+  Wait-MeowCondition { [MeowWindowCheck]::IsWindowVisible($main) } 'second launch restores original'
+  'PASS tray-only startup, zero WebViews, active core and shortcut restore'
+ }
  Wait-MeowCondition {Test-Path -LiteralPath $paint} 'first WebView render' 25
  $main=[MeowWindowCheck]::Find($app.Id,'Clash Meow')
  $tray=[MeowWindowCheck]::Find($app.Id,'ClashMeowTrayWindow')

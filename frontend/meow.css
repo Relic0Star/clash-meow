@@ -242,3 +242,9 @@ aside{min-height:0;overflow-y:auto}
 .dnsControls #privacyDns{width:100%;min-width:0;font-variant-numeric:tabular-nums}
 #dnsTest{color:var(--accent);background:var(--pale);border-color:#cce7df;font-weight:600}
 #dnsResult{grid-column:1/-1;margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.localRules{margin-bottom:22px}
+.customRule{display:grid;grid-template-columns:auto minmax(0,1.2fr) minmax(0,1fr) auto;gap:12px}
+.customRule .tools{gap:6px}
+.customRule .switch{margin-left:6px}
+.ruleEditor label,.ruleEditor select,.ruleEditor input,.ruleEditor span{width:100%;min-width:0}
+@media(max-width:880px){.customRule{grid-template-columns:auto minmax(0,1fr) minmax(0,1fr)}.customRule .tools{grid-column:2/-1;justify-content:flex-end}}

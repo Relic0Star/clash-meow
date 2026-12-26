@@ -107,6 +107,8 @@ function updatePanel(){
   <button data-action="checkVersion">${icon('refresh')}${tr('检查更新')}</button></div></div>
   <div class="line"><div class="tools"><span class="tile">${icon('globe')}</span>${tr('界面语言')}</div>
   ${btn('language',languages[document.documentElement.lang]+icon('more'))}</div>
+  <div class="line"><div class="tools"><span class="tile">${icon('power')}</span><div>${tr('开机自启动')}<small>${tr(cfg.autostart==null?'无法读取开机自启动设置':'登录 Windows 后自动启动到系统托盘')}</small></div></div>
+  <button role="switch" class="switch" data-action="autostart" aria-label="${tr('开机自启动')}" aria-checked="${!!cfg.autostart}" ${cfg.autostart==null?'disabled':''}></button></div>
   <div class="line repoRow"><div class="tools"><span class="tile">${icon('external')}</span><div><strong>GitHub</strong><small>Relic0Star/clash-meow</small></div></div>
   ${btn('repository',githubMark+tr('前往github仓库'))}</div></div>`;
 }
@@ -491,12 +493,12 @@ async function previewDraft(){
  }catch(e){if(current())out.textContent=tr(e.message)}
  finally{if(previewController===controller){previewController=null;button.disabled=false}}
 }
+const move=(action,i,label,sign,disabled=false)=>`<button class="chainMove" data-action="${action}" data-value="${i}" title="${label}" aria-label="${label}" ${disabled?'disabled':''}>${sign}</button>`;
 function chainView(){
  const dirty=chainDirty(),selected=new Map(chain.candidates.map(p=>[p.name,p.kind]));
  const valid=draftHops.length>=2&&draftHops.every(n=>selected.has(n));
  const pair=valid&&draftHops.length===2&&draftHops.every(n=>chain.encrypted?.includes(n));
  const current=chain.enabled?(runtime.coreHealthy?tr('链路已加载'):tr('内核未就绪')):tr('未启用');
- const move=(action,i,label,sign,disabled=false)=>`<button class="chainMove" data-action="${action}" data-value="${i}" title="${label}" aria-label="${label}" ${disabled?'disabled':''}>${sign}</button>`;
  const hops=draftHops.map((n,i)=>{
   const kind=selected.get(n),role=i===0?tr('入口'):i===draftHops.length-1?tr('出口'):tr('中继');
   return `<li><span class="hopNum">${i+1}</span><div class="hopName"><strong class="ellipsis" title="${esc(n)}">${nodeCaption(n)}</strong><small class="${kind?'':'danger'}">${role} · ${kind?esc(kind.toUpperCase()):tr('节点已失效')}</small></div><div class="hopActions">${move('hopUp',i,tr('上移'),'↑',i===0)}${move('hopDown',i,tr('下移'),'↓',i===draftHops.length-1)}${move('hopRemove',i,tr('移除节点'),'×')}</div></li>`;
@@ -591,6 +593,65 @@ function visibleRows(source,format){
   }
  }
  return {rows,count};
+}
+let custom={rules:[],targets:[]};
+const ruleTypes={
+ 'DOMAIN':['完整域名','www.example.com'],'DOMAIN-SUFFIX':['域名后缀','example.com'],
+ 'DOMAIN-KEYWORD':['域名关键词','example'],'PROCESS-NAME':['进程名','chrome.exe'],
+ 'IP-CIDR':['IP 地址或网段','192.168.1.0/24 · 2001:db8::/32'],'DST-PORT':['目标端口','443'],'NETWORK':['网络协议','TCP']
+};
+function targetName(target){
+ if(target==='DIRECT')return tr('直连');
+ if(target==='REJECT')return tr('拦截');
+ if(target==='GLOBAL')return tr('全局策略组');
+ return target;
+}
+function customView(){
+ const available=new Set(custom.targets);
+ const rows=custom.rules.map(({kind,value,target,enabled},i)=>{
+  const missing=!available.has(target),label=esc(targetName(target));
+  return `<div class="line customRule">
+   <span class="hopNum">${i+1}</span><div><strong class="ellipsis" title="${esc(value)}">${esc(value)}</strong><small>${tr(ruleTypes[kind][0])}</small></div>
+   <div><span class="ellipsis" title="${label}">→ ${label}</span>${missing?'<small class="danger">'+tr('目标不存在，已跳过')+'</small>':''}</div>
+   <div class="tools">${move('ruleUp',i,tr('上移'),'↑',!i)}${move('ruleDown',i,tr('下移'),'↓',i===custom.rules.length-1)}
+    ${btn('ruleEdit',tr('编辑'),i)}${btn('ruleDelete',tr('删除'),i,'danger')}
+    <button role="switch" class="switch" data-action="ruleToggle" data-value="${i}" aria-label="${tr('启用')} ${esc(value)}" aria-checked="${enabled}"></button></div></div>`;
+ }).join('');
+ return `<section class="table localRules"><div class="line"><div><h3>${tr('自定义规则')} · ${custom.rules.length}</h3>
+  <small>${tr('从上到下匹配，优先于订阅规则，应用分流优先。')}</small>
+  ${custom.active?'':'<small class="danger">'+tr('当前已暂停。关闭链式代理并切换至规则模式后生效。')+'</small>'}</div></div>${rows}</section>
+  <h3>${tr('内核规则')}</h3>`;
+}
+function ruleAction(a,i){
+ const next=custom.rules.slice(),row=next[i];
+ const save=error=>startChange('apps',async()=>{
+  try{await send('/api/custom-rules','PUT',next)}
+  catch(e){
+   if(!error?.isConnected||page!=='rules'||$('modal').open)throw e;
+   error.textContent=clean(tr(e.message));$('modal').showModal();
+  }
+ });
+ if(a==='ruleDelete')return confirmAction(tr('删除规则？'),row.value+' → '+targetName(row.target),()=>{next.splice(i,1);save()});
+ if(a==='ruleToggle'){next[i]={...row,enabled:!row.enabled};return save()}
+ if(a==='ruleUp'||a==='ruleDown'){const j=i+(a==='ruleUp'?-1:1);if(!next[j])return;[next[i],next[j]]=[next[j],next[i]];return save()}
+ const editing=a==='ruleEdit',current=editing?row:{kind:'DOMAIN-SUFFIX',target:'DIRECT',value:'',enabled:true};
+ const choices=custom.targets.map(t=>`<option value="${esc(t)}">${esc(targetName(t))}</option>`).join('');
+ dialog(tr(editing?'编辑规则':'添加规则'),`<div class="ruleEditor">
+  <label>${tr('类型')}<select id="ruleKind" name="kind">${Object.entries(ruleTypes).map(([k,[name]])=>`<option value="${k}">${tr(name)}</option>`).join('')}</select></label>
+  <label>${tr('匹配内容')}<span id="ruleInput"></span></label>
+  <label>${tr('目标')}<select id="ruleTarget" name="target" required>${choices}</select></label>
+  <small id="ruleError" class="danger" role="alert"></small></div>`,tr('保存'),data=>{
+   next[editing?i:custom.rules.length]={...Object.fromEntries(data),enabled:current.enabled};save($('ruleError'));
+  });
+ const kind=$('ruleKind');kind.value=current.kind;$('ruleTarget').value=current.target;
+ kind.onchange=async()=>{
+  const k=kind.value,value=k===current.kind?current.value:'';
+  const process=k==='PROCESS-NAME';
+  $('ruleInput').innerHTML=k==='NETWORK'?`<select name="value"><option>TCP</option><option ${value==='UDP'?'selected':''}>UDP</option></select>`:
+   `<input name="value" required maxlength="1024" autocomplete="off" ${k==='DST-PORT'?'type="number" min="1" max="65535"':''} ${process?'list="ruleApps"':''} placeholder="${ruleTypes[k][1]}" value="${esc(value)}">${process?'<datalist id="ruleApps"></datalist>':''}`;
+  if(process){const list=$('ruleApps');await loadRunningApps();list.innerHTML=runningApps.map(n=>`<option value="${esc(n)}"></option>`).join('')}
+ };
+ kind.onchange();
 }
 function listing(){
  if(page==='nodes'||page==='home')return nodes();
@@ -1044,6 +1105,10 @@ function render(){
   }
   if(page==='connections')actions+=btn('close',tr('断开全部'));
   if(page==='logs')actions+=btn('clear',tr('清空日志'));
+  if(page==='rules'){
+   if(runtime.protected)html=privacyRow()+empty(tr('请先在「安全」中关闭本次网络保护'));
+   else{html=customView();actions+=btn('ruleAdd',icon('add')+tr('添加规则'),'','primary')}
+  }
   listMarkup=listing();
   html+=`<div class="filter"><input type="search" id="search" placeholder="${tr('搜索')}${names[page]}" value="${esc(query)}"><span class="muted">${page==='nodes'?selectionCaption():page==='rules'?rules.length+tr(' 条规则'):''}</span>${page==='nodes'&&group()?.fixed?btn('auto',tr('恢复自动选择')):''}</div><div id="list">${listMarkup}</div>`;
  }
@@ -1105,7 +1170,10 @@ async function refresh(){
   }else{model={};groups=[]}
  }
  if(page==='profiles')profiles=await invoke('get_profiles');
- if(page==='rules')rules=runtime.coreHealthy?(await get('/api/core/rules')).rules||[]:[];
+ if(page==='rules'){
+  const [live,local]=await Promise.all([runtime.coreHealthy?get('/api/core/rules'):null,runtime.protected?null:get('/api/custom-rules')]);
+  rules=live?.rules||[];custom=local;
+ }
  if(page==='home')traffic(runtime.traffic||{});
  if(page==='connections'){
   connections=[];connectionRevision=undefined;
@@ -1300,11 +1368,12 @@ async function action(a,v){
   if(page!=='security')privacy=null;
   if(page!=='profiles')profiles={};
   if(page!=='connections'){connections=[];connectionRevision=undefined}
-  if(page!=='rules')rules=[];
+  if(page!=='rules'){rules=[];custom=null}
   if(page!=='logs'){logs=[];logRevision=undefined}
   if(page!=='home'&&page!=='nodes'){model={};groups=[]}
   document.querySelector('main').scrollTop=0;return refresh()}
  if(a==='cancel')return $('modal').close();
+ if(a.startsWith('rule')&&page==='rules'&&!runtime.protected&&custom)return ruleAction(a,Number(v));
  if(a==='serviceInstall'||a==='serviceRemove')return changeService(a==='serviceInstall');
  if(a==='retryPrivacy')return startChange('privacy',()=>send('/api/privacy/restore','POST',{confirm:true}));
  if(a==='forgetPrivacy')return confirmAction(tr('取消自动恢复'),tr('解除后会取消自动恢复，重启内核并恢复原订阅和网络策略。'),()=>startChange('privacy',()=>send('/api/privacy','PUT',{enable:false,confirm:true})));
@@ -1354,6 +1423,11 @@ async function action(a,v){
  }
  if(a==='more'){limit+=200;return renderList()}
  if(a==='restart'){cancelProbes();await invoke('restart_core');resetTests();return refresh()}
+ if(a==='autostart'){
+  cfg.autostart=await send('/api/autostart','PUT',!cfg.autostart);
+  document.querySelector('[data-action=autostart]')?.setAttribute('aria-checked',String(cfg.autostart));
+  return;
+ }
  if(a==='option'){
   const next=!cfg[v];
   document.querySelector('[data-action=option][data-value="'+v+'"]')?.setAttribute('aria-checked',String(next));
@@ -1386,7 +1460,8 @@ async function action(a,v){
 document.addEventListener('click',e=>{
  const b=e.target.closest('[data-action]');if(!b||busy)return;
  const {action:a,value:v}=b.dataset;
- if(changing&&(writes.has(a)||/^(hop|resetChain)/.test(a)))return notice(tr('正在应用配置，请稍后再操作'));
+ if(changing&&(writes.has(a)||/^(hop|resetChain|rule[A-Z])/.test(a)))return notice(tr('正在应用配置，请稍后再操作'));
+ if(tunBusy()&&/^rule[A-Z]/.test(a))return notice(tr('TUN 正在切换，请稍后再更改内核配置'));
  if(runtime.protected&&['tun','forgetTun','mode','restart','saveApps','applyChain','stopChain','activate','ports','option','pick','auto','batch','delay','release'].includes(a))return notice(tr('请先在「安全」中关闭本次网络保护'));
  if(a==='language')return chooseLanguage();
  if(a==='checkVersion')return void checkVersion(true);

@@ -1,5 +1,6 @@
 //! Application routing is local to the installation. Never merge these rules into a subscription.
 use crate::config::Config;
+pub mod custom;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +31,8 @@ pub struct Routing {
     pub accelerators: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<GameExit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<custom::Rule>,
 }
 
 pub const GAME: &str = "MEOW-GAME";
@@ -53,20 +56,25 @@ fn path(config: &Path) -> PathBuf {
     config.with_file_name("data").join("app-routing.json")
 }
 
+fn process_name(name: &str) -> Result<String> {
+    let name = name.trim().to_lowercase();
+    if name.len() <= 4
+        || !name.ends_with(".exe")
+        || name.encode_utf16().count() > 255
+        || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+    {
+        bail!("请输入有效的进程文件名，例如 chrome.exe");
+    }
+    Ok(name)
+}
+
 fn normalize(names: &mut Vec<String>) -> Result<()> {
     if names.len() > 512 {
         bail!("每份名单最多选择 512 个应用");
     }
     for name in names.iter_mut() {
-        *name = name.trim().to_lowercase();
-        if name.len() <= 4
-            || !name.ends_with(".exe")
-            || name.encode_utf16().count() > 255
-            || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
-            || name.chars().any(char::is_control)
-        {
-            bail!("请输入有效的进程文件名，例如 chrome.exe");
-        }
+        *name = process_name(name)?;
     }
     names.sort();
     names.dedup();
@@ -96,6 +104,7 @@ fn process_predicate<'a>(names: impl IntoIterator<Item = &'a String>) -> String 
 
 impl Routing {
     pub fn validate(&mut self) -> Result<()> {
+        custom::validate(&mut self.custom)?;
         normalize(&mut self.whitelist)?;
         normalize(&mut self.blacklist)?;
         normalize(&mut self.games)?;
@@ -203,8 +212,14 @@ impl Routing {
         self.mode != Mode::Off && (self.mode != Mode::Blacklist || !self.blacklist.is_empty())
     }
 
+    pub fn has_custom(&self) -> bool {
+        self.custom.iter().any(|r| r.enabled)
+    }
+
     pub fn needs_rules(&self, mode: &str) -> bool {
-        self.dedicated_exit() || (self.has_policy() && !mode.eq_ignore_ascii_case("direct"))
+        self.dedicated_exit()
+            || (self.has_policy() && !mode.eq_ignore_ascii_case("direct"))
+            || (mode.eq_ignore_ascii_case("rule") && self.has_custom())
     }
 
     #[cfg(test)]
@@ -214,7 +229,7 @@ impl Routing {
     }
 
     fn apply(&self, config: &mut Config) -> bool {
-        if !self.needs_rules(&config.mode) {
+        if !self.has_policy() || !self.needs_rules(&config.mode) {
             return false;
         }
         let names = self.active().expect("active policy");
@@ -326,11 +341,15 @@ pub(crate) fn apply_runtime(
 ) -> Result<bool> {
     routing.check_exit(config)?;
     selection.apply(config)?;
+    let mut custom_processes = false;
+    if !selection.enabled && config.mode.eq_ignore_ascii_case("rule") && routing.has_custom() {
+        custom_processes = custom::prepend(config, &routing.custom);
+    }
     let routed = routing.apply(config);
     if selection.enabled || routing.dedicated_exit() {
         config.strict = true;
     }
-    Ok(routed && routing.active().is_some_and(|names| !names.is_empty()))
+    Ok(custom_processes || (routed && routing.active().is_some_and(|names| !names.is_empty())))
 }
 
 pub(crate) fn document(config: &Config, processes: bool) -> Result<String> {

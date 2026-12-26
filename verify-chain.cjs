@@ -31,7 +31,7 @@ async function free(){const s=net.createServer(),p=await listen(s);await new Pro
  fs.writeFileSync(file,fixture);
  const proc=spawn(path.join(dir,'clash-meow.exe'),['--headless','--api-port',String(manager),'--config',file],{cwd,windowsHide:true,env:{...process.env,LOCALAPPDATA:cwd}});
  async function api(route,method='GET',body){
-  const r=await fetch(origin+route,{method,body:body&&JSON.stringify(body),headers:{'content-type':'application/json'},signal:AbortSignal.timeout(35000)});
+  const r=await fetch(origin+route,{method,body:body&&JSON.stringify(body),headers:{'content-type':'application/json',origin},signal:AbortSignal.timeout(35000)});
   const text=await r.text();if(!r.ok)throw Error(r.status+' '+text.slice(0,160));return text?JSON.parse(text):null
  }
  const apply=(hops,enabled=true)=>api('/api/proxy-chain','PUT',{enabled,hops});
@@ -62,8 +62,12 @@ async function free(){const s=net.createServer(),p=await listen(s);await new Pro
   const opts=await api('/api/proxy-chain');assert.equal(opts.enabled,false);assert.equal(opts.candidates.length,4);
   assert.deepEqual(Object.keys(opts.candidates[0]).sort(),['kind','name']);
   await expect('target');await udp(true);
+  const block=value=>api('/api/custom-rules','PUT',[{kind:'NETWORK',value,target:'REJECT',enabled:true}]);
+  await block('UDP');await expect('target');await udp(false);
   for(const invalid of [['A'],['B','B'],['A','unknown'],['DIRECT','C']])await assert.rejects(apply(invalid),/400/);
   await apply(['A','B']);await expect('A B target');
+  await block('TCP');assert.equal((await api('/api/custom-rules')).active,false);
+  await api('/api/core/reload','POST');await expect('A B target');
   // The normal profile tolerates the invalid cipher. Strict relay activation must roll back.
   await assert.rejects(apply(['A','Broken','B']),/恢复/);
   assert.deepEqual((await api('/api/proxy-chain')).hops,['A','B']);
@@ -84,7 +88,8 @@ async function free(){const s=net.createServer(),p=await listen(s);await new Pro
   await expect('C B A target');
   const other=await api('/api/profiles','POST',{name:'Second',content:fixture.replaceAll('Pick','Other')});
   await assert.rejects(api('/api/profiles/'+encodeURIComponent(other.id.id)+'/activate','POST'),/409/);
-  await apply(['C','B','A'],false);await expect('target');
+  await apply(['C','B','A'],false);assert.equal(await visit(),false);
+  await api('/api/custom-rules','PUT',[]);await expect('target');
   assert.equal(fs.readFileSync(file,'utf8'),initial);
   console.log('PASS relay order, rejection, restart, exceptions, profile validation and restoration');
   if(process.argv.includes('--ui')){

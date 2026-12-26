@@ -18,7 +18,7 @@ async function free(){
  const child=spawn(path.join(dir,'clash-meow.exe'),['--headless','--api-port',String(manager),'--config',file],{cwd,stdio:'ignore',windowsHide:true,env:{...process.env,LOCALAPPDATA:cwd}});
  const pid=()=>Number(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command','(Get-CimInstance Win32_Process -Filter "Name=\'meow.exe\' AND ParentProcessId='+child.pid+'").ProcessId'],{windowsHide:true,encoding:'utf8'}).trim());
  async function api(route,method='GET',body){
-  const r=await fetch(origin+route,{method,body:body&&JSON.stringify(body),headers:{'content-type':'application/json'},signal:AbortSignal.timeout(40000)});
+  const r=await fetch(origin+route,{method,body:body&&JSON.stringify(body),headers:{'content-type':'application/json',origin},signal:AbortSignal.timeout(40000)});
   if(!r.ok)throw Error(route+' '+r.status);const text=await r.text();return text?JSON.parse(text):null;
  }
  let owned=false;
@@ -28,7 +28,7 @@ async function free(){
   const first=(await api('/api/profiles')).current;
   const second=(await api('/api/profiles','POST',{name:'Other',content:fixture.replace('name: Pick','name: Other')})).id.id;
   const before=pid();assert(before>0);
-  const times={profile:[],chain:[],mode:[],routing:[]};
+  const times={profile:[],chain:[],mode:[],routing:[],missingTarget:[]};
   async function sample(key,fn){
    const start=performance.now();await fn();times[key].push(+(performance.now()-start).toFixed(1));
   }
@@ -90,6 +90,20 @@ async function free(){
    assert.deepEqual(await api('/api/app-routing'),routing);
    assert.equal((await api('/api/core/rules')).rules.length,mode==='off'?3001:3002);
   }
+  const custom=rules=>api('/api/custom-rules','PUT',rules);
+  const local={kind:'DOMAIN',value:'custom.invalid',target:'Pick',enabled:true};
+  await custom([local]);
+  assert.equal((await api('/api/core/rules')).rules[0].payload,local.value);
+  await api('/api/profiles/'+second+'/activate','POST');
+  for(let i=0;i<10;i++){
+   local.enabled=!local.enabled;
+   await sample('missingTarget',()=>custom([local]));
+   assert.equal((await api('/api/custom-rules')).rules[0].enabled,local.enabled);
+  }
+  assert.equal((await api('/api/core/rules')).rules.length,3001);
+  await api('/api/profiles/'+first+'/activate','POST');
+  assert.equal((await api('/api/core/rules')).rules[0].payload,local.value);
+  await custom([]);
   const same=before===afterProfiles&&before===afterChains&&before===afterModes&&before===pid();
   console.log('180 nodes, 3000 domain rules, API elapsed ms',times,'same core PID:',same);
   if(!process.argv.includes('--baseline'))assert(same,'compatible switches restarted the core');

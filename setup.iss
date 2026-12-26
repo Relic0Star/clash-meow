@@ -1,5 +1,5 @@
 #define MyAppName "Clash Meow"
-#define MyAppVersion "0.1.29"
+#define MyAppVersion "0.1.31"
 #define MyAppExeName "clash-meow.exe"
 #define RepoURL "https://github.com/Relic0Star/clash-meow"
 #define PackageDir "clash-meow-windows-x64"
@@ -114,11 +114,19 @@ begin
   if Code <> 0 then Result := CustomMessage('QuitFailed');
 end;
 
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ServiceCode: Integer;
+  Startup: String;
 begin
-  if (CurUninstallStep <> usUninstall) or UninstallSilent then Exit;
+  if CurUninstallStep <> usUninstall then Exit;
+  if RegQueryStringValue(HKCU, RunKey, '{#MyAppName}', Startup) and
+     (CompareText(Startup, '"' + ExpandConstant('{app}\{#MyAppExeName}') + '" --tray') = 0) then
+    RegDeleteValue(HKCU, RunKey, '{#MyAppName}');
+  if UninstallSilent then Exit;
   if not RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\ClashMeowTun') then Exit;
   if MsgBox(CustomMessage('RemoveTun'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
     Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--service-action remove', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ServiceCode);

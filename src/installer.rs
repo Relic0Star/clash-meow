@@ -64,11 +64,7 @@ fn request_quit(hwnd: HWND, pid: u32) -> i32 {
         result
     }
 }
-pub fn close_for_setup(target: &Path) -> i32 {
-    let manager = target.join("clash-meow.exe");
-    let Ok(expected) = fs::canonicalize(&manager) else {
-        return if manager.exists() { DENIED } else { 0 };
-    };
+fn find_tray(expected: &Path) -> Option<(HWND, u32)> {
     let mut previous = HWND::default();
     while let Ok(hwnd) = unsafe {
         FindWindowExW(
@@ -87,11 +83,31 @@ pub fn close_for_setup(target: &Path) -> i32 {
             continue;
         }
         if image(pid).is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(expected.as_os_str())) {
-            let code = request_quit(hwnd, pid);
-            if code != 0 {
-                return code;
-            }
-            break;
+            return Some((hwnd, pid));
+        }
+    }
+    None
+}
+
+pub fn show_existing() -> bool {
+    let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
+        return false;
+    };
+    let Some((hwnd, _)) = find_tray(&exe) else {
+        return false;
+    };
+    unsafe { PostMessageW(hwnd, WM_COMMAND, WPARAM(1001), LPARAM(0)).is_ok() }
+}
+
+pub fn close_for_setup(target: &Path) -> i32 {
+    let manager = target.join("clash-meow.exe");
+    let Ok(expected) = fs::canonicalize(&manager) else {
+        return if manager.exists() { DENIED } else { 0 };
+    };
+    if let Some((hwnd, pid)) = find_tray(&expected) {
+        let code = request_quit(hwnd, pid);
+        if code != 0 {
+            return code;
         }
     }
     // Never terminate a process by filename. Wait for any final file locks,

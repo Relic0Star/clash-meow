@@ -3,6 +3,7 @@
 mod api;
 mod app_routing;
 mod args;
+mod autostart;
 mod compat;
 mod config;
 mod core;
@@ -57,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config_path = resolve_config_path(args.config)?;
     #[cfg(windows)]
-    if !args.headless && relaunch_for_saved_tun(&config_path) {
+    if !args.headless && relaunch_for_saved_tun(&config_path, args.tray) {
         return Ok(());
     }
     let (mut config, existing_yaml) = load_config(&config_path)?;
@@ -80,7 +81,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     drop(normalized_yaml);
     let listener =
-        tokio::net::TcpListener::bind((api_server.host.as_str(), api_server.port)).await?;
+        match tokio::net::TcpListener::bind((api_server.host.as_str(), api_server.port)).await {
+            Ok(listener) => listener,
+            #[cfg(windows)]
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrInUse
+                    && !args.headless
+                    && !args.tray
+                    && installer::show_existing() =>
+            {
+                return Ok(())
+            }
+            Err(e) => return Err(e.into()),
+        };
     let port = api_server.port;
     #[cfg(windows)]
     if unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() } {
@@ -107,7 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = if args.headless {
         tokio::signal::ctrl_c().await.map_err(Into::into)
     } else {
-        webview::run(port)
+        webview::run(port, args.tray)
     };
     api_task.abort();
     let _ = api_task.await;
@@ -169,7 +182,7 @@ fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, Box<dyn std
 // Ask Windows for its normal UAC prompt only when the user last left TUN on.
 // Declining the prompt still opens the desktop with the adapter off.
 #[cfg(windows)]
-fn relaunch_for_saved_tun(config: &std::path::Path) -> bool {
+fn relaunch_for_saved_tun(config: &std::path::Path, tray: bool) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
         core::{w, PCWSTR},
@@ -189,7 +202,12 @@ fn relaunch_for_saved_tun(config: &std::path::Path) -> bool {
         return false;
     };
     let exe: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
-    let args: Vec<u16> = "--config \""
+    let prefix = if tray {
+        "--tray --config \""
+    } else {
+        "--config \""
+    };
+    let args: Vec<u16> = prefix
         .encode_utf16()
         .chain(config.as_os_str().encode_wide())
         .chain("\"\0".encode_utf16())

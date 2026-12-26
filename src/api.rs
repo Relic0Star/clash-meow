@@ -203,6 +203,7 @@ impl ApiServer {
             .route("/*path", any(serve_frontend_file))
             .route("/health", get(health))
             .route("/api/language", axum::routing::put(set_language))
+            .route("/api/autostart", axum::routing::put(set_autostart))
             .route(
                 "/api/updates/check",
                 axum::routing::post(crate::updates::check),
@@ -274,6 +275,10 @@ impl ApiServer {
             .route(
                 "/api/app-routing",
                 get(get_app_routing).put(update_app_routing),
+            )
+            .route(
+                "/api/custom-rules",
+                get(get_custom_rules).put(update_custom_rules),
             )
             .route(
                 "/api/proxy-chain",
@@ -378,6 +383,7 @@ async fn finish_config_writes(
                     | "/api/privacy/dns"
                     | "/api/tun-service"
                     | "/api/app-routing"
+                    | "/api/custom-rules"
                     | "/api/core/reload"
                     | "/api/core/accelerator"
                     | "/api/system-proxy"
@@ -388,6 +394,22 @@ async fn finish_config_writes(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     next.run(request).await
+}
+
+async fn set_autostart(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(enable): Json<bool>,
+) -> Result<Json<bool>, ApiError> {
+    if !privacy::local_origin(&headers, state.manager_port) {
+        return Err((StatusCode::FORBIDDEN, "请从本机设置页面操作".into()));
+    }
+    crate::autostart::set(enable).map(Json).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "无法更改开机自启动设置".into(),
+        )
+    })
 }
 
 async fn set_language(
@@ -1685,6 +1707,7 @@ async fn activate_profile(
 async fn ui_settings(State(state): State<AppState>) -> Json<serde_json::Value> {
     let c = state.config.read().await;
     Json(serde_json::json!({
+        "autostart": crate::autostart::enabled().ok(),
         "port": c.port, "socks-port": c.socks_port, "mixed-port": c.mixed_port,
         "unified-delay": c.unified_delay, "tcp-concurrent": c.tcp_concurrent,
         "vision-preconnect": c.vision_preconnect,
@@ -1878,6 +1901,7 @@ async fn apply_with_commit(
             if matches!(source, ConfigSource::Mode)
                 && !chain.enabled
                 && !routing.has_policy()
+                && !routing.has_custom()
                 && live_reload::local_controller(&config)
             {
                 live_reload::apply_mode(state, &config.mode, &yaml).await?;
@@ -2660,13 +2684,57 @@ async fn update_proxy_chain(
     .map_err(internal_error)?
 }
 
+async fn get_custom_rules(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.config_change.read().await;
+    let routing = crate::app_routing::Routing::load(&state.config_path).map_err(internal_error)?;
+    let chain = crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
+    let config = state.config.read().await;
+    let targets: Vec<_> = crate::app_routing::custom::targets(&config).collect();
+    Ok(Json(
+        serde_json::json!({"rules": routing.custom, "targets": targets,
+            "active": !chain.enabled && config.mode.eq_ignore_ascii_case("rule")}),
+    ))
+}
+
+async fn update_custom_rules(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(mut rules): Json<Vec<crate::app_routing::custom::Rule>>,
+) -> Result<StatusCode, ApiError> {
+    if !privacy::local_origin(&headers, state.manager_port) {
+        return Err((StatusCode::FORBIDDEN, "请从本机设置页面操作".into()));
+    }
+    let _guard = state.config_change.write().await;
+    state.privacy.check_idle()?;
+    let previous = crate::app_routing::Routing::load(&state.config_path).map_err(internal_error)?;
+    crate::app_routing::custom::validate(&mut rules)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if rules == previous.custom {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let changed = {
+        let config = state.config.read().await;
+        crate::app_routing::custom::changed(&config, &previous.custom, &rules)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    let next = crate::app_routing::Routing {
+        custom: rules,
+        ..previous.clone()
+    };
+    save_routing(&state, previous, &next, changed).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn get_app_routing(
     State(state): State<AppState>,
 ) -> Result<Json<crate::app_routing::Routing>, ApiError> {
     // The preferences file is published with an atomic rename.
-    crate::app_routing::Routing::load(&state.config_path)
-        .map(Json)
-        .map_err(internal_error)
+    let mut routing =
+        crate::app_routing::Routing::load(&state.config_path).map_err(internal_error)?;
+    routing.custom.clear();
+    Ok(Json(routing))
 }
 
 async fn running_apps() -> Result<Json<Vec<String>>, ApiError> {
@@ -2684,7 +2752,9 @@ async fn update_app_routing(
     let _guard = state.config_change.write().await;
     state.privacy.check_idle()?;
     let previous = crate::app_routing::Routing::load(&state.config_path).map_err(internal_error)?;
+    next.custom = previous.custom.clone();
     if previous == next {
+        next.custom.clear();
         return Ok(Json(next));
     }
     if next.mode == crate::app_routing::Mode::Games {
@@ -2703,17 +2773,30 @@ async fn update_app_routing(
             }
         }
     }
-    let changed = !next.same_policy(&previous)
-        && (next.has_policy() || previous.has_policy())
-        && state.meow.lock().await.status() == Status::Running;
-    let chain = if changed {
+    save_routing(&state, previous, &next, false).await?;
+    next.custom.clear();
+    Ok(Json(next))
+}
+
+async fn save_routing(
+    state: &AppState,
+    previous: crate::app_routing::Routing,
+    next: &crate::app_routing::Routing,
+    custom: bool,
+) -> Result<(), ApiError> {
+    let apps = !next.same_policy(&previous) && (next.has_policy() || previous.has_policy());
+    let chain = if (apps || custom) && state.meow.lock().await.status() == Status::Running {
         Some(crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?)
     } else {
         None
     };
     let reload = if let Some(chain) = &chain {
         let config = state.config.read().await;
-        chain.enabled || previous.needs_rules(&config.mode) || next.needs_rules(&config.mode)
+        (apps
+            && (chain.enabled
+                || previous.needs_rules(&config.mode)
+                || next.needs_rules(&config.mode)))
+            || (custom && !chain.enabled && config.mode.eq_ignore_ascii_case("rule"))
     } else {
         false
     };
@@ -2721,29 +2804,29 @@ async fn update_app_routing(
         let config = state.config.read().await.clone();
         let chain = chain.expect("reload has a chain snapshot");
         if let Some(prepared) =
-            live_reload::Prepared::with_routing(&state, config, &chain, next.clone()).await?
+            live_reload::Prepared::with_routing(state, config, &chain, next.clone()).await?
         {
             prepared
-                .apply(&state, &chain, || {
+                .apply(state, &chain, || {
                     next.save(&state.config_path).map_err(|e| e.to_string())
                 })
                 .await?;
-            return Ok(Json(next));
+            return Ok(());
         }
     }
-    let tun = reload && tun_enabled(&state).await?;
+    let tun = reload && tun_enabled(state).await?;
     next.save(&state.config_path).map_err(internal_error)?;
     if reload {
-        if let Err((code, reason)) = launch_core_locked(&state, true).await {
+        if let Err((code, reason)) = launch_core_locked(state, true).await {
             previous.save(&state.config_path).map_err(internal_error)?;
-            let _ = launch_core_locked(&state, true)
+            let _ = launch_core_locked(state, true)
                 .await
                 .map_err(|(_, e)| internal_error(format!("分流设置已撤销，恢复内核失败：{e}")))?;
-            if tun && !tun_enabled(&state).await? {
-                set_tun(&state, true).await?;
+            if tun && !tun_enabled(state).await? {
+                set_tun(state, true).await?;
             }
             return Err((code, format!("应用分流未生效，已恢复上次设置。{reason}")));
         }
     }
-    Ok(Json(next))
+    Ok(())
 }
