@@ -178,14 +178,17 @@ async function freePort(){
   assert(await p.isDisabled('[data-action=checkVersion]'));await screenshot('download');
   await go('home');assert.match(await p.innerText('#updateBanner'),/35%/);
   phase='failed';await p.waitForFunction(()=>document.querySelector('#updateBanner').textContent.includes('校验失败'));
-  await go('release');await go('settings');assert.equal(downloads,2);
+  await go('settings');await go('manualRelease');await p.waitForTimeout(120);
+  assert.equal(opens,2);assert.equal(downloads,1);
+  await go('release');await p.waitForFunction(()=>document.querySelector('#manualRelease').hidden);
+  assert.equal(downloads,2);
   phase='verifying';await p.waitForFunction(()=>document.querySelector('#checkStatus').innerText.includes('正在校验'));
   phase='ready';await p.waitForFunction(()=>document.querySelector('#checkStatus').innerText.includes('已就绪'));
   await p.reload();await wait();await go('settings');
   await p.waitForFunction(()=>document.querySelector('.preferences [data-action=release]').textContent==='重启并更新');
   await go('release');await go('cancel');assert.equal(installs,0);
   await go('release');await p.locator('#confirm').click();await wait();
-  assert.equal(installs,1);assert.equal(opens,1);
+  assert.equal(installs,1);assert.equal(opens,2);
   phase='idle';mode='new';
   await go('home');
   const priority=async (value,confirm=true)=>{

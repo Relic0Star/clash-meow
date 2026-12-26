@@ -65,10 +65,9 @@ pub(super) fn asset<'a>(release: &'a Release, version: &str) -> Option<(&'a Asse
         return None;
     }
     let name = format!("Clash-Meow-{version}-windows-x64.zip");
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == name && a.state == "uploaded" && (1..=LIMIT).contains(&a.size))?;
+    let asset = release.assets.iter().find(|a| {
+        a.name == name && a.state == "uploaded" && a.size.is_none_or(|n| (1..=LIMIT).contains(&n))
+    })?;
     let digest = asset.digest.as_deref()?.strip_prefix("sha256:")?;
     (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some((asset, digest))
 }
@@ -89,14 +88,18 @@ fn allowed(url: &url::Url) -> bool {
         )
 }
 
-async fn get_zip(client: &reqwest::Client, mut url: url::Url) -> Result<reqwest::Response, Error> {
+pub(super) async fn get_asset(
+    client: &reqwest::Client,
+    mut url: url::Url,
+    timeout: Duration,
+) -> Result<reqwest::Response, Error> {
     for _ in 0..4 {
         if !allowed(&url) {
             return Err(CORRUPT);
         }
         let response = client
             .get(url.clone())
-            .timeout(Duration::from_secs(300))
+            .timeout(timeout)
             .send()
             .await
             .map_err(|_| FAILED)?;
@@ -163,17 +166,32 @@ async fn receive(
 
 async fn prepare(version: &str) -> Result<package::Stage, Error> {
     let client = client()?;
-    let release = fetch_release(&client, API).await?;
+    let release = latest(&client, &LATEST, API, Some(version)).await?;
     let info = compare(CURRENT, &release)?;
     if !info.available || info.latest != version {
         return Err(BUSY);
     }
-    let (asset, digest) = asset(&release, version).ok_or(CORRUPT)?;
-    JOB.lock().unwrap().progress.total = asset.size;
+    download_package(&client, &release, version, root()?).await
+}
+
+async fn download_package(
+    client: &reqwest::Client,
+    release: &Release,
+    version: &str,
+    root: PathBuf,
+) -> Result<package::Stage, Error> {
+    let (asset, digest) = asset(release, version).ok_or(CORRUPT)?;
     let url = format!("{REPO}/releases/download/v{version}/{}", asset.name)
         .parse()
         .map_err(|_| INVALID)?;
-    receive(get_zip(&client, url).await?, asset.size, digest, root()?).await
+    let response = get_asset(client, url, Duration::from_secs(300)).await?;
+    let size = asset
+        .size
+        .or_else(|| response.content_length())
+        .filter(|n| (1..=LIMIT).contains(n))
+        .ok_or(CORRUPT)?;
+    JOB.lock().unwrap().progress.total = size;
+    receive(response, size, digest, root).await
 }
 
 pub async fn status() -> Json<Progress> {
@@ -351,9 +369,9 @@ mod tests {
     })).unwrap();
         assert!(asset(&r, "9.9.9").is_some());
         assert!(asset(&r, "9.9.8").is_none());
-        r.assets[0].size = LIMIT + 1;
+        r.assets[0].size = Some(LIMIT + 1);
         assert!(asset(&r, "9.9.9").is_none());
-        r.assets[0].size = 20;
+        r.assets[0].size = Some(20);
         r.assets[0].digest = None;
         assert!(asset(&r, "9.9.9").is_none());
     }
@@ -383,26 +401,53 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "Downloads the public release to a temporary directory without running it"]
-    async fn verify_live_github_package() {
-        let client = client().unwrap();
-        let release = fetch_release(&client, API).await.unwrap();
-        let version = compare(CURRENT, &release).unwrap().latest;
-        let (a, hash) = asset(&release, &version).expect("no eligible ZIP");
-        let url = format!("{REPO}/releases/download/v{version}/{}", a.name)
-            .parse()
+    #[ignore = "Simulates HTTP 429 and validates the public GitHub ZIP in a temporary directory"]
+    async fn live_rate_limit_fallback() {
+        use axum::{routing::get, Router};
+        let app = Router::new().route("/limit", get(|| async { StatusCode::TOO_MANY_REQUESTS }));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/limit", socket.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .user_agent("Clash-Meow-test")
+            .build()
+            .unwrap();
+        let cache = Cache::new(None);
+        let release = latest(&http, &cache, &endpoint, None).await.unwrap();
+        task.abort();
+        let version = compare("0.1.29", &release).unwrap().latest;
+        assert!(asset(&release, &version).unwrap().0.size.is_none());
+        let release = latest(&http, &cache, &endpoint, Some(&version))
+            .await
             .unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let stage = receive(
-            get_zip(&client, url).await.unwrap(),
-            a.size,
-            hash,
+        let stage = download_package(
+            &client().unwrap(),
+            &release,
+            &version,
             tmp.path().to_owned(),
         )
         .await
         .unwrap();
         assert!(stage.dir.path().join("clash-meow.exe").is_file());
         assert!(!stage.dir.path().join("config.yaml").exists());
-        println!("Validated v{version}, {} bytes, no execution", a.size);
+        println!("HTTP 429 fallback verified v{version}, no execution");
+    }
+
+    #[tokio::test]
+    #[ignore = "Downloads the public release to a temporary directory without running it"]
+    async fn verify_live_github_package() {
+        let client = client().unwrap();
+        let release = latest(&client, &LATEST, API, None).await.unwrap();
+        let version = compare(CURRENT, &release).unwrap().latest;
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = download_package(&client, &release, &version, tmp.path().to_owned())
+            .await
+            .unwrap();
+        assert!(stage.dir.path().join("clash-meow.exe").is_file());
+        assert!(!stage.dir.path().join("config.yaml").exists());
+        println!("Validated v{version}, no execution");
     }
 }

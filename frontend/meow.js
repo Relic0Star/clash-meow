@@ -103,7 +103,8 @@ function updatePanel(){
  return `<div class="table preferences"><div class="line">
   <div class="tools"><span class="tile">${icon('download')}</span><div><div class="versionTitle"><strong>Clash Meow</strong> <span class="pill">v${esc(currentVersion)}</span></div>
   <small id="checkStatus" role="status"></small><progress id="updateProgress" max="100" hidden></progress></div></div>
-  <div class="tools"><button data-action="release" class="primary" hidden></button>
+  <div class="tools"><button id="manualRelease" data-action="manualRelease" hidden>GitHub ↗</button>
+  <button data-action="release" class="primary" hidden></button>
   <button data-action="checkVersion">${icon('refresh')}${tr('检查更新')}</button></div></div>
   <div class="line"><div class="tools"><span class="tile">${icon('globe')}</span>${tr('界面语言')}</div>
   ${btn('language',languages[document.documentElement.lang]+icon('more'))}</div>
@@ -132,6 +133,9 @@ function paintUpdates(){
  check.disabled=updates.checking||updating();
  check.setAttribute('aria-busy',String(updates.checking));
  const action=document.querySelector('.preferences [data-action=release]');
+ const manual=$('manualRelease');
+ manual.hidden=!updates.error||updates.checking||waiting||(available&&!updates.downloadable);
+ manual.title=manual.ariaLabel=tr('前往下载')+' · GitHub';
  action.hidden=!available;action.textContent=label;action.disabled=waiting||updates.checking;
  const progress=$('updateProgress');progress.hidden=!downloading;progress.value=updates.progress;
  const time=updates.checked?new Date(updates.checked).toLocaleTimeString(document.documentElement.lang,{hour:'2-digit',minute:'2-digit'}):'';
@@ -193,12 +197,12 @@ async function checkVersion(manual=false){
   updates.timer=setTimeout(()=>checkVersion(),updates.error?30*60*1000:6*60*60*1000);
  }
 }
-async function openRelease(repository=false){
- if(!repository){
+async function openRelease(action){
+ if(action==='release'){
   if(updates.phase==='ready')return restartUpdate();
   if(updates.downloadable)return downloadUpdate();
  }
- try{await send(repository?'/api/updates/repository':'/api/updates/open','POST',null)}
+ try{await send(action==='repository'?'/api/updates/repository':'/api/updates/open','POST',null)}
  catch{notice(tr('无法打开默认浏览器，请在 GitHub 查看发布页'))}
 }
 function status(){
@@ -1465,8 +1469,7 @@ document.addEventListener('click',e=>{
  if(runtime.protected&&['tun','forgetTun','mode','restart','saveApps','applyChain','stopChain','activate','ports','option','pick','auto','batch','delay','release'].includes(a))return notice(tr('请先在「安全」中关闭本次网络保护'));
  if(a==='language')return chooseLanguage();
  if(a==='checkVersion')return void checkVersion(true);
- if(a==='repository')return void openRelease(true);
- if(a==='release')return void openRelease();
+ if(['repository','release','manualRelease'].includes(a))return void openRelease(a);
  if(a==='snooze'){updates.snoozed=true;return paintUpdates()}
  if(a==='tunService'||(a==='tun'&&!tun.enable&&tun.admin===false&&!tun.service)){
   if(!changing&&!tunBusy())return void run(serviceDialog);
