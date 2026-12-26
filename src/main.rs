@@ -3,6 +3,7 @@
 mod api;
 mod app_routing;
 mod args;
+mod compat;
 mod config;
 mod core;
 #[cfg(windows)]

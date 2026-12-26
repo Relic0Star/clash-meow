@@ -37,15 +37,12 @@ pub(super) fn validate(c: &Config) -> Result<()> {
     for p in c.proxies.iter().flatten() {
         ensure!(matches!(
             p.proxy_type.as_str(),
-            "ss" | "ssr"
-                | "vless"
+            "ss" | "vless"
                 | "vmess"
                 | "trojan"
                 | "http"
                 | "socks5"
-                | "hysteria"
                 | "hysteria2"
-                | "tuic"
                 | "anytls"
                 | "snell"
                 | "trusttunnel"
@@ -460,6 +457,75 @@ mod tests {
         c
     }
     #[test]
+    fn worker_rejects_non_native_outbounds_and_the_manager_validates_before_launch() {
+        let mut c = fixture();
+        c.proxies = Some(serde_json::from_value(json!([
+             {"name":"T","type":"tuic","server":"127.0.0.1","port":443,"token":"test"},
+             {"name":"H","type":"hysteria","server":"127.0.0.1","port":444,"up":10,"down":100},
+             {"name":"R","type":"ssr","server":"127.0.0.1","port":445,"cipher":"aes-256-cfb","password":"test","protocol":"origin","obfs":"plain"}
+        ])).unwrap());
+        assert!(validate(&c).is_err());
+        assert!(c.proxies.as_ref().unwrap().iter().all(crate::compat::valid));
+        for key in [
+            "certificate",
+            "private-key",
+            "plugin",
+            "dialer-proxy",
+            "interface-name",
+            "skip-cert-verify",
+        ] {
+            let mut bad = c.clone();
+            bad.proxies.as_mut().unwrap()[0]
+                .details
+                .insert(key.into(), json!("external"));
+            assert!(validate(&bad).is_err());
+            assert!(!crate::compat::valid(&bad.proxies.as_ref().unwrap()[0]));
+        }
+    }
+    #[test]
+    fn service_receives_only_ephemeral_bindings_and_keeps_the_same_tun_on_reload() {
+        let mut config = fixture();
+        config.proxies=Some(serde_json::from_value(json!([
+            {"name":"Node","type":"tuic","server":"127.0.0.1","port":443,"token":"remote-credential"}
+        ])).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let (data, bridge) = prepare_start(&path, config.clone(), None, None).unwrap();
+        assert!(!String::from_utf8_lossy(&data).contains("remote-credential"));
+        let start: Start = serde_json::from_slice(&data).unwrap();
+        let mut initial = start.config;
+        let addr = "127.0.0.1:33501";
+        normalize(&mut initial, addr, "test-only").unwrap();
+        let node = &initial.proxies.as_ref().unwrap()[0];
+        assert_eq!(node.proxy_type, "ss");
+        assert_eq!(node.details["server"], "127.0.0.1");
+        let old_port = node.details["port"].clone();
+        let mut c = config.clone();
+        let same = crate::compat::Bridge::prepare(&mut c, bridge.as_ref()).unwrap();
+        assert_eq!(c.proxies.as_ref().unwrap()[0].details["port"], old_port);
+        let t = Target {
+            initial,
+            addr: addr.into(),
+            client: reqwest::Client::new(),
+            secret: "test-only".into(),
+            auth: "test-only".into(),
+            protected: false,
+        };
+        let encode = |c: &Config| {
+            serde_json::to_vec(&json!({"payload":STANDARD.encode(document(c,false).unwrap())}))
+                .unwrap()
+        };
+        assert!(t.reload(&encode(&config)).is_err());
+        let reloaded = t.reload(&encode(&c)).unwrap();
+        let doc = STANDARD
+            .decode(reloaded["payload"].as_str().unwrap())
+            .unwrap();
+        let result: Config = serde_yaml::from_slice(&doc).unwrap();
+        assert!(result.tun.unwrap().enable);
+        assert_eq!(result.proxies.unwrap()[0].details["port"], old_port);
+        assert!(same.unwrap().warning().is_none());
+    }
+    #[test]
     fn service_accepts_bundled_transports_but_rejects_unrelated_options() {
         let mut c = fixture();
         c.proxies = Some(
@@ -498,7 +564,8 @@ mod tests {
             ..Default::default()
         };
         routing.save(&path).unwrap();
-        let data = prepare_start(&path, base.clone(), None).unwrap();
+        let (data, bridge) = prepare_start(&path, base.clone(), None, None).unwrap();
+        assert!(bridge.is_none());
         let start: Start = serde_json::from_slice(&data).unwrap();
         assert!(start.processes);
         assert!(start.config.secret.is_none() && start.config.external_controller.is_none());

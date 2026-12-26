@@ -4,6 +4,8 @@
 
 ## 输出文件
 
+管理器内嵌未修改的 Mihomo v1.19.35 发行压缩包，兼容组件以独立进程运行。`LICENSE.meow.txt` 同时包含 Meow 许可、Mihomo 版本、上游地址和 GPLv3 全文。分发时请保留这些说明，并为接收者提供[对应版本源码](https://github.com/MetaCubeX/mihomo/archive/refs/tags/v1.19.35.tar.gz)及构建说明。
+
 - `clash-meow-windows-x64/` 可直接运行。升级时，脚本保留此目录已有的配置和用户数据。
 - `clash-meow-windows-x64.zip` 从清单单独生成，仅包含管理器、内核、Wintun、相应许可、前端、使用说明和 `defaults/config.yaml`。
 
@@ -25,12 +27,12 @@ tar -tf .\clash-meow-windows-x64.zip
 ISCC.exe .\setup.iss
 ```
 
-输出文件为 `Clash-Meow-0.1.26-windows-x64-Setup.exe`。安装程序只复制清单里的运行文件，从 `defaults/` 读取空白配置和使用说明。默认安装位置为 `%LOCALAPPDATA%\Programs\Clash Meow`。同目录升级和卸载都会保留已有的 `config.yaml` 与 `data/`。
+输出文件为 `Clash-Meow-0.1.29-windows-x64-Setup.exe`。安装程序只复制清单里的运行文件，从 `defaults/` 读取空白配置和使用说明。默认安装位置为 `%LOCALAPPDATA%\Programs\Clash Meow`。同目录升级和卸载都会保留已有的 `config.yaml` 与 `data/`。
 
 
 ## 应用内更新
 
-发布时将版本号同步到 Cargo.toml、clash-meow.rc 和 setup.iss。正式 GitHub Release 的标签使用 v 加版本号，例如 `v0.1.26`。上传同版本的 `Clash-Meow-0.1.26-windows-x64.zip` 和安装程序。两个客户端都从正式版读取绿色包，文件名和大小写须与版本匹配。保持压缩包根目录的文件结构，避免多套一层文件夹。
+发布时将版本号同步到 Cargo.toml、clash-meow.rc 和 setup.iss。正式 GitHub Release 的标签使用 v 加版本号，例如 `v0.1.29`。上传同版本的 `Clash-Meow-0.1.29-windows-x64.zip` 和安装程序。两个客户端都从正式版读取绿色包，文件名和大小写须与版本匹配。保持压缩包根目录的文件结构，避免多套一层文件夹。
 
 管理器从固定仓库请求最新正式版，只接受更高的正式版本号。下载后核对 GitHub 提供的 SHA-256 和体积。只替换程序、驱动、许可和前端文件。更新包缺失或缺少摘要时，界面提供发布页入口。
 

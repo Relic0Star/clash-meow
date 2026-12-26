@@ -202,9 +202,10 @@ async function openRelease(repository=false){
 function status(){
  $('core').textContent=runtime.coreHealthy?tr('Meow 内核运行中'):tr('内核未就绪');
  $('dot').className=runtime.coreHealthy?'online':'';
- $('warning').hidden=runtime.coreHealthy&&!runtime.restoreError&&!runtime.disconnected;
+ $('warning').hidden=runtime.coreHealthy&&!runtime.restoreError&&!runtime.disconnected&&!runtime.compatWarning;
  if(runtime.disconnected){$('warning').textContent=tr('TUN 服务已断开，系统阻断已解除');return}
  if(runtime.restoreError){$('warning').textContent=tr('网络保护未恢复，请前往安全页检查')+' · '+clean(tr(runtime.restoreError));return}
+ if(runtime.coreHealthy&&runtime.compatWarning){$('warning').textContent=tr(runtime.compatWarning);return}
  $('warning').textContent=runtime.protected?tr('内核未就绪 · 系统阻断仍开启'):clean(tr(runtime.coreFailure?.detail)||tr('内核未启动，请检查端口或在设置中重新启动。'));
 }
 async function readNodes(){
@@ -851,7 +852,7 @@ function securityView(){
  if(!s)return empty(tr('正在连接'));
  const on=s.active,unavailable=on&&(!s.ready||!runtime.coreHealthy);
  const canProtect=s.admin||s.service;
- const state=on?tr(s.disconnected?'TUN 服务已断开，系统阻断已解除':unavailable?'内核未就绪 · 系统阻断仍开启':'双栈 TUN 已就绪'):tr(!canProtect?'请在设置中安装或修复 TUN 服务':!s.nodes.length?'没有可用的加密节点':'未开启');
+ const state=on?tr(s.disconnected?'TUN 服务已断开，系统阻断已解除':unavailable?'内核未就绪 · 系统阻断仍开启':'双栈 TUN 已就绪'):tr(!canProtect?'请点击 TUN 旁的齿轮安装或修复服务':!s.nodes.length?'没有可用的加密节点':'未开启');
  const blockHttp=on?!!s.blockHttp:privacyDraft.blockHttp;
  const httpPorts=s.httpPorts||[];
  const ports=esc(s.ports.join(', '));
@@ -1371,7 +1372,7 @@ async function action(a,v){
  if(a==='activate'||a==='update')return startChange(a,()=>profileAction(a,v));
  if(a==='import'||a==='local'){
   const remote=a==='import';
-  return dialog(remote?tr('添加订阅'):tr('本地配置'),`<label>${tr('名称')}<input name="name" placeholder="${tr('选填')}"></label>`+(remote?`<label>${tr('订阅链接')}<input name="url" type="url" required autocomplete="off" spellcheck="false" placeholder="https://"></label><small>${tr('外部订阅必须使用 HTTPS，仅本机回环地址允许 HTTP')}</small><label class="subscriptionProxy"><input type="checkbox" name="selfProxy">${tr('通过本机 Meow 下载和更新')}</label><small>${tr('遵循当前分流规则，代理不可用时停止下载。')}</small>`:`<label>${tr('选择配置文件')}<input name="file" type="file" accept=".yml,.yaml,.txt,.conf,.json,.b64"></label><label>${tr('或粘贴配置和节点链接')}<textarea name="content" autocomplete="off" spellcheck="false"></textarea></label><small>${tr('支持 Clash YAML、Base64 和每行一个节点链接。仅包含节点时自动生成选择组。')}</small>`),tr('导入'),async data=>{
+  return dialog(remote?tr('添加订阅'):tr('本地配置'),`<label>${tr('名称')}<input name="name" placeholder="${tr('选填')}"></label>`+(remote?`<label>${tr('订阅链接')}<input name="url" type="url" required autocomplete="off" spellcheck="false" placeholder="https://"></label><small>${tr('外部订阅必须使用 HTTPS，仅本机回环地址允许 HTTP')}</small><label class="subscriptionProxy"><input type="checkbox" name="selfProxy">${tr('通过本机 Meow 下载和更新')}</label><small>${tr('遵循当前分流规则，代理不可用时停止下载。')}</small>`:`<label>${tr('选择配置文件')}<input name="file" type="file" accept=".yml,.yaml,.txt,.conf,.json,.b64"></label><label>${tr('或粘贴配置和节点链接')}<textarea name="content" autocomplete="off" spellcheck="false"></textarea></label><small>${tr('支持 Clash YAML、Base64、节点链接和 SIP008。sing-box JSON 仅导入兼容的节点，不导入路由、DNS 和监听设置。')}</small>`),tr('导入'),async data=>{
    const payload={name:data.get('name').trim(),option:{with_proxy:false}};
    if(remote){const url=new URL(data.get('url'));if(!/^https?:$/.test(url.protocol))throw Error(tr('需要 HTTP 或 HTTPS 链接'));payload.url=url.href;payload.name||=url.hostname;if(data.get('selfProxy'))payload.option.self_proxy=true}
    else{const f=data.get('file');payload.content=f.size?await f.text():data.get('content').trim();if(!payload.content)throw Error(tr('请选择文件或粘贴配置'));payload.name||=f.name||tr('本地配置')}

@@ -215,14 +215,14 @@ fn candidate(p: &ProxyConfig) -> Option<(Server<'_>, u16, &'static [u8])> {
                 | "2022-blake3-aes-256-gcm"
                 | "2022-blake3-chacha20-poly1305"
         ),
-        "trojan" | "hysteria2" | "tuic" => opt.get("tls").is_none_or(|v| v.as_bool() == Some(true)),
+        "trojan" | "hysteria2" => opt.get("tls").is_none_or(|v| v.as_bool() == Some(true)),
         "vless" | "vmess" => opt.get("tls")?.as_bool() == Some(true),
         _ => false,
     };
     // Restrict the physical adapter exception to the actual transport.
     // UDP carried inside a TLS tunnel still leaves the device as TCP.
     let protocols: &'static [u8] = match p.proxy_type.as_str() {
-        "hysteria2" | "tuic" => &[17],
+        "hysteria2" => &[17],
         "ss" if opt.get("udp").and_then(Value::as_bool) != Some(false) => &[6, 17],
         _ => &[6],
     };
@@ -567,7 +567,7 @@ impl Saved {
     }
 }
 pub(super) async fn restore(state: &AppState) -> Result<(), ApiError> {
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     if !remembered_protection(&state.config_path) || state.privacy.active() {
         return Ok(());
     }
@@ -618,7 +618,7 @@ pub(super) async fn update(
     if !choice.confirm || !local_origin(&headers, state.manager_port) {
         return Err((StatusCode::FORBIDDEN, "请从本机「安全」页面确认操作".into()));
     }
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     if !choice.enable {
         Saved::clear(&state.config_path)?;
         let pending = state.privacy.restore_error.lock().unwrap().take().is_some();
@@ -713,7 +713,7 @@ async fn apply(state: &AppState, choice: Choice, expected: Option<String>) -> Re
         return Err(invalid(STALE_DNS));
     }
     if !elevated() && !service::available() {
-        return Err(invalid("请在设置中安装或修复 TUN 服务"));
+        return Err(invalid("请点击 TUN 旁的齿轮安装或修复服务"));
     }
     if state.accelerator.snapshot().mode != accelerator::Mode::Off
         || crate::proxy_chain::Chain::load(&state.config_path)

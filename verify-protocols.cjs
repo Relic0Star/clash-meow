@@ -151,6 +151,60 @@ async function stop(p){if(p&&p.exitCode===null){const done=once(p,'exit');p.kill
     assert(Number.isFinite(sample.delay)&&visits>before);
   }
   console.log('PASS TrustTunnel H2/H3, Snell, WireGuard, Hy2 ports, XHTTP, SOCKS TLS and aliases after array import, Base64 refresh and restart');
+  const latencyAndConnect=async name=>{
+   await select(name);
+   let before=visits;
+   const result=await api('core/proxies/'+encodeURIComponent(name)+'/delay?timeout=3500&url='+encodeURIComponent(endpoint));
+   assert(Number.isFinite(result.delay)&&visits>before);
+   before=visits;
+   await require('node:util').promisify(execFile)('curl.exe',['--disable','-fsS','--max-time','4','--noproxy','','--proxy','http://127.0.0.1:'+mixed,endpoint],{windowsHide:true});
+   assert(visits>before);
+  };
+  const tunnel='masque://'+encodeURIComponent(key('private'))+'@127.0.0.1:443?publicKey='+encodeURIComponent(key('public'))+'&address=10.8.0.2%2F32%2Cfd00%3A%3A2%2F128&mtu=1280&network=quic&congestion-controller=cubic&sni=node.invalid';
+  const extraLinks=[
+   tunnel+'#MasqueLink',
+   'vmess://'+id+'@127.0.0.1:443?security=tls&encryption=auto&type=ws&path=%2Fstream&sni=node.invalid#VMlink',
+   'socks://'+b64(local+':'+edge)+'#Packed',
+   'vless://'+id+'@127.0.0.1:443?encryption=mlkem768x25519plus.native.1rtt.'+pbk+'#VLenc',
+   tunnel.replace('mtu=1280','mtu=1100'),tunnel.replace('network=quic','network=h2'),tunnel+'&insecure=1'
+  ];
+  const modern=await add({content:extraLinks.join('\n')});
+  assert.equal(modern.skipped,3);
+  await activate(modern.id.id);await check(['MasqueLink','VMlink','Packed','VLenc']);
+  await latencyAndConnect('Packed');
+  console.log('PASS MASQUE QUIC, VMess URI, VLESS Encryption and full Base64 SOCKS link, invalid options skipped');
+  const sipServer={id,remarks:'SIP',server:local,server_port:ss,method:'aes-256-gcm',password:'test:only',plugin:'',plugin_opts:''};
+  remote=JSON.stringify({version:1,servers:[sipServer,{...sipServer,remarks:'SIP',plugin:'external.exe'}]});
+  const sip=await add({url});assert.equal(sip.skipped,1);
+  await activate(sip.id.id);await check(['SIP']);await latencyAndConnect('SIP');
+  console.log('PASS SIP008 import and real Shadowsocks requests');
+  const tls={enabled:true,server_name:'node.invalid'};
+  const node=(type,tag,opts)=>({type,tag,server:local,server_port:443,...opts});
+  const sing={inbounds:[{type:'mixed',listen_port:1}],route:{final:'DIRECT'},dns:{servers:[]},outbounds:[
+   node('shadowsocks','BoxSS',{method:'aes-256-gcm',password:'test:only',server_port:ss}),
+   node('http','BoxHTTP',{server_port:edge}),node('socks','BoxSocks',{version:'5',server_port:edge}),
+   node('vless','BoxVL',{uuid:id,tls,transport:{type:'grpc',service_name:'grpc1'}}),
+   node('vless','BoxReality',{uuid:id,flow:'xtls-rprx-vision',tls:{...tls,utls:{enabled:true,fingerprint:'chrome'},reality:{enabled:true,public_key:pbk,short_id:'1234'}}}),
+   node('vmess','BoxVM',{uuid:id,tls,security:'auto',alter_id:0,transport:{type:'ws',path:'/test',headers:{Host:'node.invalid'}}}),
+   node('trojan','BoxTrojan',{password:'test',tls}),node('anytls','BoxAnyTLS',{password:'test',tls}),
+   node('hysteria2','BoxHY2',{password:'test',tls,server_port:undefined,server_ports:['5000:5100','5200'],hop_interval:'15s'}),
+   {type:'selector',tag:'select',outbounds:['BoxSS']},{type:'direct',tag:'DIRECT'},
+   node('http','Via',{detour:'BoxSS'}),node('trojan','Insecure',{password:'test',tls:{enabled:true,insecure:true}})
+  ]};
+  const boxNames=sing.outbounds.slice(0,9).map(n=>n.tag);
+  remote=b64(JSON.stringify(sing));compressed=true;
+  const box=await add({url});assert.equal(box.skipped,4);
+  await activate(box.id.id);await check(boxNames);
+  for(const n of boxNames.slice(0,3))await latencyAndConnect(n);
+  const refreshBox=()=>api('profiles/'+box.id.id+'/update','POST',{});
+  remote=JSON.stringify(sing);assert.equal((await refreshBox()).reloaded,false);
+  const good=fs.readFileSync(config,'utf8');
+  remote=JSON.stringify({outbounds:sing.outbounds.slice(-4)});
+  await assert.rejects(refreshBox(),/400/);assert.equal(fs.readFileSync(config,'utf8'),good);
+  assert.equal((await api('core/groups/MEOW-SELECT/selection')).now,'BoxSocks');
+  await api('core/reload','POST');await check(boxNames);
+  compressed=false;
+  console.log('PASS sing-box 8 protocols, 9 nodes, HTTP/SOCKS/SS requests, gzip/Base64 refresh, restart and rollback');
   const inline=await add({content:'\uFEFF'+raw});assert.equal(inline.skipped,3);
   await api('profiles/save','POST',{uid:inline.id.id,file_data:b64(lines[2])});
   await activate(inline.id.id);await check(['HTTP']);
@@ -167,6 +221,16 @@ async function stop(p){if(p&&p.exitCode===null){const done=once(p,'exit');p.kill
    await page.click('#confirm');
    await page.getByText(/已跳过 3 个/).first().waitFor();
    console.log('PASS Edge pasted links and skip notice');
+   await page.click('[data-action=local]');
+   await page.getByText(/sing-box JSON 仅导入兼容的节点/).first().waitFor();
+   await page.setInputFiles('input[name=file]',{name:'outbounds.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(sing))});
+   const importedFile=page.waitForResponse(r=>r.url()===origin+'/api/profiles'&&r.request().method()==='POST');
+   await page.click('#confirm');
+   const fileResult=await (await importedFile).json();
+   assert.equal(fileResult.skipped,4);
+   await page.getByText(/已跳过 4 个/).first().waitFor();
+   assert.equal((await api('profiles')).current,inline.id.id);
+   console.log('PASS Edge sing-box JSON file import, skip notice, no automatic activation');
   }
   await stop(peer);peer=null;
   await assert.rejects(api('core/proxies/HTTP/delay?timeout=1000&url='+encodeURIComponent(endpoint)));

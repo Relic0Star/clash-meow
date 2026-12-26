@@ -118,6 +118,7 @@ pub struct MeowCore {
     state: Status,
     path: Option<PathBuf>,
     child: Option<Child>,
+    bridge: Option<crate::compat::Bridge>,
     #[cfg(windows)]
     lease: Option<crate::api::service::Lease>,
     // Never reuse a socket across different child processes, even at the same address.
@@ -137,6 +138,7 @@ impl MeowCore {
             state: Status::Stopped,
             path: None,
             child: None,
+            bridge: None,
             #[cfg(windows)]
             lease: None,
             controller: None,
@@ -157,7 +159,11 @@ impl MeowCore {
     }
 
     #[cfg(windows)]
-    pub(crate) fn attach(&mut self, lease: crate::api::service::Lease) -> Result<()> {
+    pub(crate) fn attach(
+        &mut self,
+        lease: crate::api::service::Lease,
+        bridge: Option<crate::compat::Bridge>,
+    ) -> Result<()> {
         self.cancel_probes();
         self.controller = Some(
             reqwest::Client::builder()
@@ -167,6 +173,7 @@ impl MeowCore {
                 .build()?,
         );
         self.lease = Some(lease);
+        self.bridge = bridge;
         self.overview = Default::default();
         self.last_error = None;
         self.state = Status::Running;
@@ -183,6 +190,15 @@ impl MeowCore {
     #[cfg(windows)]
     pub(crate) fn child(&self) -> Option<&Child> {
         self.child.as_ref()
+    }
+    pub(crate) fn bridge(&self) -> Option<crate::compat::Bridge> {
+        self.bridge.clone()
+    }
+    pub(crate) fn install_bridge(
+        &mut self,
+        next: Option<crate::compat::Bridge>,
+    ) -> Option<crate::compat::Bridge> {
+        std::mem::replace(&mut self.bridge, next)
     }
     pub async fn start(
         &mut self,
@@ -245,9 +261,32 @@ impl MeowCore {
         }
         let workdir = config_path.parent().unwrap_or_else(|| Path::new("."));
         self.runtime_file = None;
-        let runtime_file = match private_yaml {
-            Some(yaml) => Some(crate::app_routing::RuntimeFile::create(config_path, yaml)?),
-            None => crate::app_routing::RuntimeFile::prepare(config, config_path)?,
+        self.bridge = None;
+        // Private documents (network protection, previews and service workers)
+        // have already selected their exact outbounds. Never add other nodes.
+        let (runtime_file, bridge) = if private_yaml.is_none() && crate::compat::needed(config) {
+            let mut runtime = config.clone();
+            let path = config_path.to_path_buf();
+            let (yaml, bridge) = tokio::task::spawn_blocking(move || {
+                let processes = crate::app_routing::apply_runtime(
+                    &mut runtime,
+                    &crate::proxy_chain::Chain::load(&path)?,
+                    &crate::app_routing::Routing::load(&path)?,
+                )?;
+                let bridge = crate::compat::Bridge::prepare(&mut runtime, None)?;
+                Ok::<_, Error>((crate::app_routing::document(&runtime, processes)?, bridge))
+            })
+            .await??;
+            (
+                Some(crate::app_routing::RuntimeFile::create(config_path, &yaml)?),
+                bridge,
+            )
+        } else {
+            let file = match private_yaml {
+                Some(yaml) => Some(crate::app_routing::RuntimeFile::create(config_path, yaml)?),
+                None => crate::app_routing::RuntimeFile::prepare(config, config_path)?,
+            };
+            (file, None)
         };
         let launch_path = runtime_file
             .as_ref()
@@ -283,6 +322,7 @@ impl MeowCore {
         self.controller = Some(controller);
         self.overview = Default::default();
         self.runtime_file = runtime_file;
+        self.bridge = bridge;
         self.last_error = None;
         self.state = Status::Running;
         Ok(())
@@ -309,6 +349,7 @@ impl MeowCore {
         }
         self.last_error = None;
         self.runtime_file = None;
+        self.bridge = None;
         self.controller = None;
         self.state = Status::Stopped;
         Ok(())
@@ -329,6 +370,7 @@ impl MeowCore {
                     self.child = None;
                     self.controller = None;
                     self.runtime_file = None;
+                    self.bridge = None;
                     self.state = Status::Error;
                     self.last_error = Some(format!("meow 内核已退出：{exit}"));
                     self.state.clone()

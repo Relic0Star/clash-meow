@@ -97,9 +97,12 @@ rules: ["MATCH,DIRECT"]
     assert.equal((await invoke('get_runtime_config'))['vision-preconnect'], false);
     assert.equal(runtimeConfig.tun['auto-route'], true);
     assert.equal((await send('/api/core/tun', 'PUT', {enable:false})).enable, false);
-    if (!runtime.isAdmin) {
-      await assert.rejects(send('/api/core/tun', 'PUT', {enable:true}), /管理员/);
-    }
+    // An unelevated manager can activate a real TUN via the installed service.
+    // Only inspect its state here. Dedicated adapter tests cover activation.
+    const service=await window.__MEOW__.get('/api/tun-service');
+    assert.equal(service.admin,runtime.isAdmin);
+    assert.equal(typeof service.running,'boolean');
+    assert(!service.running||service.installed);
     assert.equal(view.schemaVersion, 1);
     assert.equal(view.global.name, 'GLOBAL');
     assert.equal(view.groups.length, 3);

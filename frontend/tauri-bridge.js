@@ -129,7 +129,7 @@
       const s = await coreGet('/api/ui/runtime' + (query.toString() ? '?' + query : ''));
       return {
         protected:!!s.protected, disconnected:!!s.disconnected, restoreError:s.restoreError, proxy:s.proxy, accelerator:s.accelerator??{mode:'off',active:false,error:null}, traffic:s.traffic, logs:s.logs, revision:s.revision, append:s.append, retained:s.retained,
-        core: s.core, coreHealthy: s.healthy, mode: s.healthy ? 'Sidecar' : 'NotRunning',
+        core: s.core, coreHealthy: s.healthy, compatWarning:s.compatWarning, mode: s.healthy ? 'Sidecar' : 'NotRunning',
         coreFailure: s.error ? { kind: 'startFailed', detail: s.error } : null,
         service: 'unavailable', serviceUnavailableReason: null, pendingAction: null,
         sidecarAllowed: true, isAdmin: !!s.admin, opInFlight: s.core === 'starting',

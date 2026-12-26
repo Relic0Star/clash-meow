@@ -9,6 +9,10 @@
 
 ## 编译
 
+单独运行管理器的 `cargo build`、`cargo test` 或 Clippy 前，先执行 `.\prepare-compat.ps1`。打包入口 `package.bat` 会自动执行此步骤。脚本从 [Mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35) 下载 Windows amd64 v1 压缩包，校验 SHA-256 后缓存到 `target/compat`。离线构建时预先放入同一压缩包，再执行 `.\prepare-compat.ps1 -Offline`。清空 target 后需重新准备。
+
+管理器内嵌原始压缩包，按需解压并再次校验可执行文件。Meow 和兼容进程之间仅使用本机回环地址，每个节点使用独立的临时凭据。回归测试使用 `node verify-compat.cjs clash-meow-windows-x64`，需将 `MEOW_TEST_MIHOMO`、`MEOW_HY1_SERVER` 和 `MEOW_TEST_OPENSSL` 分别指向 Mihomo v1.19.35、Hysteria 1.3.5 和 OpenSSL 可执行文件。临时证书只用于本次测试，不导入系统证书库。
+
 在项目根目录使用 PowerShell 运行以下命令。
 
 ```powershell
@@ -26,6 +30,12 @@
 
 ## 回归测试
 
+兼容节点完整回归可运行 `node verify-compat.cjs <解压目录> --reorder --scale --lifecycle --faults --soak`。脚本在本机创建临时协议端点，验证 TCP / UDP、错误指纹、重复节点重排、500 和 2,000 个混合节点、8 路并发测速、连续切换和失败回滚。故障测试只终止本次启动的临时管理器下的兼容进程，检查有限重试、原生节点、手动恢复和退出清理。对照旧版可单独运行 `--lifecycle --baseline`。计时只包含本地操作。
+
+使用 `--lifecycle --endurance` 连续切换 200 次，也可传入 `--endurance=800` 延长测试。每次切换后都发起一次实际回环请求，每 40 次核对进程和临时文件数量，记录日志保留行数，以及测试管理器和 Meow 子进程的句柄数、线程数和私有内存。
+
+兼容组件由桌面管理器运行，TUN 服务只接收转换后的本机节点。兼容组件异常退出后用原端口和原凭据重试，连续失败会停止重试。Windows 默认路由通知触发物理网卡复核。运行 `cargo test --locked compat` 可验证模拟网卡变化和 Windows 通知的注册与注销，无需修改系统路由。
+
 以下测试使用独立临时配置和动态分配的本机端口。前两个测试也可通过环境变量 `MEOW_TEST_PORT` 指定空闲的管理端口。
 
 ```powershell
@@ -34,7 +44,13 @@ node verify-app-routing.cjs
 .\verify-subscription.ps1
 ```
 
-运行 `node verify-protocols.cjs <解压目录> --ui` 可验证逐行链接、Base64 和纯节点订阅。测试使用本机回环服务和两个独立 Meow 实例，检查内核加载与切换、SS/HTTP/SOCKS5 请求及测速、异常更新回滚、重名批量导入和界面提示。省略 `--ui` 可跳过 Edge 检查。Snell、WireGuard、MASQUE 等只检查加载和切换，无需外部服务器。
+运行 `node verify-protocols.cjs <解压目录> --ui` 验证逐行链接、纯节点订阅、sing-box JSON 的八类出站、SIP008 v1、VMess URI、完整 Base64 SOCKS、MASQUE QUIC 链接和 VLESS Encryption 参数。两个独立 Meow 实例使用回环地址和临时密钥，检查加载与切换、gzip / Base64 刷新、异常更新回滚、重名批量导入和重启。SS、HTTP、SOCKS5 还会实际转发请求并测速。省略 `--ui` 可跳过 Edge 的粘贴、文件导入和跳过提示检查。
+
+额外的内核协议测试可在已配置构建工具的 PowerShell 中运行以下命令。
+
+```powershell
+cargo test --locked --release --target x86_64-pc-windows-msvc --manifest-path .\meow-rs-core\meow-proxy-0.32.0\Cargo.toml --lib --features masque,trusttunnel-h3 -- 'masque::loopback_test' 'vless::encryption::loopback_tests' 'vmess::' --test-threads=1
+```
 
 订阅测试也可直接运行 `node verify-config.cjs <解压目录>`。它使用本机 HTTP 服务模拟订阅，检查 DNS 和策略组字段、重复或已占用的端口、活动订阅保护、更新失败回滚、下载选项保留和清除订阅地址。无需提供真实订阅，也不会启用系统代理或 TUN。
 

@@ -362,6 +362,8 @@ pub fn prepare_profile(config: &mut Config) -> Result<usize, String> {
             kind.make_ascii_lowercase();
             node.proxy_type = match kind.as_str() {
                 "hy2" => "hysteria2".into(),
+                "hy" | "hysteria1" => "hysteria".into(),
+                "shadowsocksr" => "ssr".into(),
                 "wg" => "wireguard".into(),
                 "shadowsocks" => "ss".into(),
                 "https" => {
@@ -375,7 +377,7 @@ pub fn prepare_profile(config: &mut Config) -> Result<usize, String> {
                 }
                 _ => kind,
             };
-            for key in ["password", "username", "psk"] {
+            for key in ["password", "username", "psk", "token", "auth-str"] {
                 if let Some(value) = node.details.get_mut(key).filter(|v| v.is_number()) {
                     *value = value.to_string().into();
                 }
@@ -385,11 +387,21 @@ pub fn prepare_profile(config: &mut Config) -> Result<usize, String> {
                     *p = n.into();
                 }
             }
+            if matches!(node.proxy_type.as_str(), "tuic" | "hysteria") {
+                if let Some(alpn) = node.details.get_mut("alpn") {
+                    if let Some(s) = alpn.as_str() {
+                        *alpn = serde_json::json!(s.split(',').map(str::trim).collect::<Vec<_>>());
+                    }
+                }
+            }
         }
         // Never rewrite references in a rule set or an existing group.
         if bare {
             let before = nodes.len();
             nodes.retain(|n| {
+                if crate::compat::kind(&n.proxy_type) {
+                    return crate::compat::valid(n);
+                }
                 matches!(
                     n.proxy_type.as_str(),
                     "ss" | "vmess"
@@ -423,6 +435,13 @@ pub fn prepare_profile(config: &mut Config) -> Result<usize, String> {
                 exclude_filter: None,
             }]);
             config.rules = Some(vec!["MATCH,MEOW-SELECT".into()]);
+        }
+        if !bare
+            && nodes
+                .iter()
+                .any(|n| crate::compat::kind(&n.proxy_type) && !crate::compat::valid(n))
+        {
+            return Err("TUIC、SSR 或 Hysteria 节点参数不兼容，已保留原配置".into());
         }
         validate_fields(config)?;
     } else {

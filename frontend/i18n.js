@@ -4,6 +4,10 @@
 const languages={'zh-CN':'简体中文','zh-TW':'繁體中文',en:'English',ja:'日本語'};
 const columns={en:0,ja:1,'zh-TW':2};
 const catalog={
+ "正在恢复 TUIC、SSR 和 Hysteria 1 节点": ["Restoring TUIC, SSR and Hysteria 1 proxies","TUIC、SSR、Hysteria 1 ノードを復旧しています","正在復原 TUIC、SSR 和 Hysteria 1 節點"],
+ "兼容进程未能恢复，请重启内核": ["Could not restore the compatibility process. Restart the core.","互換プロセスを復旧できませんでした。コアを再起動してください。","相容處理程序未能復原，請重新啟動核心"],
+ "TUIC、SSR 或 Hysteria 节点参数不兼容，已保留原配置": ["Unsupported TUIC, SSR or Hysteria settings. Your previous configuration was kept.","TUIC、SSR、Hysteria の設定に対応していないため、以前の設定を維持しました。","TUIC、SSR 或 Hysteria 節點參數不相容，已保留原設定"],
+ "TUIC、SSR 或 Hysteria 兼容节点启动失败，请检查协议和参数": ["Could not start TUIC, SSR or Hysteria proxies. Check protocol settings.","TUIC、SSR、Hysteria の起動に失敗しました。プロトコル設定を確認してください。","TUIC、SSR 或 Hysteria 相容節點啟動失敗，請檢查協定與參數"],
  "网络保护": ["Network protection","ネットワーク保護","網路保護"],
  "已启用网络保护": ["Network protection enabled","ネットワーク保護を有効にしました","已啟用網路保護"],
  "已解除网络保护": ["Network protection disabled","ネットワーク保護を解除しました","已解除網路保護"],
@@ -24,7 +28,7 @@ const catalog={
  "请先关闭 TUN 和网络保护": ["Turn off TUN and network protection first.","先に TUN とネットワーク保護を無効にしてください。","請先關閉 TUN 和網路保護"],
  "服务操作未完成，请确认 Windows 授权并检查安装包": ["Service setup failed. Check Windows approval and your installation files.","設定に失敗しました。Windows の承認とインストールファイルを確認してください。","服務操作未完成，請確認 Windows 授權並檢查安裝檔"],
  "无法连接新版 TUN 服务，请点击 TUN 旁的齿轮并选择「修复服务」": ["Cannot connect to the updated TUN service. Click the gear next to TUN and select Repair Service.","新しい TUN サービスに接続できません。TUN 横の歯車から「サービスを修復」を選択してください。","無法連線至新版 TUN 服務，請點選 TUN 旁的齒輪並選擇「修復服務」"],
- "请在设置中安装或修复 TUN 服务": ["Install or repair the TUN service in Settings.","設定で TUN サービスをインストールまたは修復してください。","請在設定中安裝或修復 TUN 服務"],
+ "请点击 TUN 旁的齿轮安装或修复服务": ["Use the gear next to TUN to install or repair the service.","TUN 横の歯車からサービスをインストールまたは修復してください。","請點選 TUN 旁的齒輪安裝或修復服務"],
  "前往设置": ["Open Settings","設定を開く","前往設定"],
  "重试": ["Retry","再試行","重試"],
  "网络保护未恢复，请前往安全页检查": ["Protection was not restored. Check Security.","保護が復元されませんでした。セキュリティを確認してください。","網路保護未恢復，請前往安全頁檢查"],
@@ -41,7 +45,7 @@ const catalog={
  "未能保存网络保护设置": ["Could not save protection settings.","保護設定を保存できません。","無法儲存網路保護設定"],
  "未能取消自动恢复": ["Could not cancel automatic restore.","自動復元を解除できません。","無法取消自動恢復"],
  "服务模式仅支持本机监听、内置内核和静态节点，请检查配置": ["Service mode requires local listeners, the bundled core and supported static nodes. Check your profile.","サービスモードにはローカル待受、同梱コア、対応する静的ノードが必要です。設定を確認してください。","服務模式僅支援本機監聽、內建核心及靜態節點，請檢查設定"],
- "TUN 服务启动失败，请检查端口、网卡和配置，或在设置中修复服务": ["TUN failed to start. Check ports, adapters and settings, or repair the service in Settings.","TUN を起動できません。ポート、アダプター、設定を確認するか、設定でサービスを修復してください。","TUN 服務啟動失敗，請檢查連接埠、網卡和設定，或在設定中修復服務"],
+ "TUN 服务启动失败，请检查端口、网卡和配置，或点击 TUN 旁的齿轮修复服务": ["TUN failed to start. Check ports, adapters and settings, or repair the service using the gear next to TUN.","TUN を起動できません。ポート、アダプター、設定を確認するか、TUN 横の歯車からサービスを修復してください。","TUN 服務啟動失敗，請檢查連接埠、網卡和設定，或點選 TUN 旁的齒輪修復服務"],
  "阿里云": ["AliDNS","Alibaba Cloud","阿里雲"],
  "腾讯 DNSPod": ["Tencent DNSPod","Tencent DNSPod","騰訊 DNSPod"],
  "中国大陆": ["Mainland China","中国本土","中國大陸"],
@@ -59,7 +63,7 @@ const catalog={
  "无法保存加密 DNS 选择": ["Could not save your DNS selection.","DNS の選択を保存できませんでした。","無法儲存加密 DNS 選擇"],
  "选择配置文件": ["Choose a profile file","設定ファイルを選択","選擇設定檔"],
  "或粘贴配置和节点链接": ["Or paste a profile or proxy links","または設定やノードリンクを貼り付け","或貼上設定及節點連結"],
- "支持 Clash YAML、Base64 和每行一个节点链接。仅包含节点时自动生成选择组。": ["Accepts Clash YAML, Base64 or one proxy link per line. Node lists get a selection group automatically.","Clash YAML、Base64、1 行 1 件のノードリンクに対応。ノードだけの場合は選択グループを作成します。","支援 Clash YAML、Base64 及每行一個節點連結。只有節點時會自動建立選擇群組。"],
+ "支持 Clash YAML、Base64、节点链接和 SIP008。sing-box JSON 仅导入兼容的节点，不导入路由、DNS 和监听设置。": ["Accepts Clash YAML, Base64, proxy links and SIP008. Only compatible nodes are imported from sing-box JSON. Routes, DNS and listeners are ignored.","Clash YAML、Base64、ノードリンク、SIP008 に対応。sing-box JSON からは対応ノードのみを取り込み、ルート、DNS、待受設定は取り込みません。","支援 Clash YAML、Base64、節點連結和 SIP008。sing-box JSON 僅匯入相容節點，不匯入路由、DNS 和監聽設定。"],
  "已跳过 {0} 个无效或不兼容的节点": ["Skipped {0} invalid or incompatible proxies","無効または非対応のノードを {0} 件スキップしました","已略過 {0} 個無效或不相容的節點"],
  "未找到可用节点，请检查订阅格式、协议和证书选项": ["No usable proxies. Check the format, protocol and certificate options.","利用可能なノードがありません。形式、プロトコル、証明書設定をご確認ください。","找不到可用節點，請檢查訂閱格式、協定與憑證選項"],
  "阻断常见 HTTP 端口": ["Block common HTTP ports","一般的な HTTP ポートを遮断","阻斷常用 HTTP 連接埠"],

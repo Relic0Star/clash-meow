@@ -16,14 +16,14 @@ use windows_service::{
 
 mod broker;
 #[path = "service/windows.rs"]
-mod platform;
+pub(crate) mod platform;
 pub(crate) use platform::manage;
 const NAME: &str = "ClashMeowTun";
 // A v1 worker can leave loopback DNS behind on forced shutdown. Require the
 // matching supervisor before handing a new TUN session to a service.
 const PIPE: &str = r"\\.\pipe\ClashMeowTun-v2";
-const MISSING: &str = "请在设置中安装或修复 TUN 服务";
-const FAILURE: &str = "TUN 服务启动失败，请检查端口、网卡和配置，或在设置中修复服务";
+const MISSING: &str = "请点击 TUN 旁的齿轮安装或修复服务";
+const FAILURE: &str = "TUN 服务启动失败，请检查端口、网卡和配置，或点击 TUN 旁的齿轮修复服务";
 const UNSUPPORTED: &str = "服务模式仅支持本机监听、内置内核和静态节点，请检查配置";
 static OWNER: OnceLock<String> = OnceLock::new();
 
@@ -53,7 +53,7 @@ pub(super) async fn configure(
     if !a.confirm || !privacy::local_origin(&headers, state.manager_port) {
         return Err((StatusCode::FORBIDDEN, "请从本机设置确认操作".into()));
     }
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     state.privacy.check_idle()?;
     if state.meow.lock().await.managed() || state.tun.snapshot().pending.is_some() {
         return Err((StatusCode::CONFLICT, "请先关闭 TUN 和网络保护".into()));
@@ -235,7 +235,8 @@ fn prepare_start(
     path: &std::path::Path,
     mut config: crate::config::Config,
     protection: Option<Protection>,
-) -> Result<Vec<u8>, ApiError> {
+    previous: Option<crate::compat::Bridge>,
+) -> Result<(Vec<u8>, Option<crate::compat::Bridge>), ApiError> {
     let processes = if protection.is_some() {
         config.proxies = None;
         config.proxy_groups = None;
@@ -254,6 +255,10 @@ fn prepare_start(
     };
     config.secret = None;
     config.external_controller = None;
+    // Only the desktop manager runs the companion. The service receives
+    // native loopback SS2022 adapters, never the upstream credentials.
+    let bridge =
+        crate::compat::Bridge::prepare(&mut config, previous.as_ref()).map_err(internal_error)?;
     broker::validate(&config).map_err(|_| (StatusCode::BAD_REQUEST, UNSUPPORTED.into()))?;
     let data = serde_json::to_vec(&Start {
         config,
@@ -264,7 +269,7 @@ fn prepare_start(
     if data.len() > PROFILE_BODY_LIMIT {
         return Err((StatusCode::BAD_REQUEST, UNSUPPORTED.into()));
     }
-    Ok(data)
+    Ok((data, bridge))
 }
 
 pub(super) async fn begin(
@@ -273,9 +278,11 @@ pub(super) async fn begin(
     protection: Option<Protection>,
 ) -> Result<(), ApiError> {
     let path = state.config_path.clone();
-    let data = tokio::task::spawn_blocking(move || prepare_start(&path, config, protection))
-        .await
-        .map_err(internal_error)??;
+    let previous = state.meow.lock().await.bridge();
+    let (data, bridge) =
+        tokio::task::spawn_blocking(move || prepare_start(&path, config, protection, previous))
+            .await
+            .map_err(internal_error)??;
     // Finish all local validation before taking down a working listener.
     if state.meow.lock().await.managed() {
         state
@@ -312,7 +319,7 @@ pub(super) async fn begin(
         .meow
         .lock()
         .await
-        .attach(Lease { pipe, gateway, pid })
+        .attach(Lease { pipe, gateway, pid }, bridge)
         .map_err(internal_error)
 }
 

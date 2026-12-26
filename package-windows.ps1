@@ -4,12 +4,24 @@ $dist = Join-Path $PSScriptRoot 'clash-meow-windows-x64'
 $release = Join-Path $PSScriptRoot 'release-windows'
 $binary = 'target\x86_64-pc-windows-msvc\release\clash-meow.exe'
 $driver = 'meow-rs-core\official-release\meow-v0.32.0-x86_64-pc-windows-msvc'
+$notices = Join-Path $PSScriptRoot 'target\compat\LICENSE.meow.txt'
+$notice = @'
+Mihomo v1.19.35, Copyright MetaCubeX and contributors
+Unmodified standalone executable from the official Windows amd64 v1 archive.
+License: GNU GPL version 3, reproduced below.
+Release: https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35
+Corresponding source: https://github.com/MetaCubeX/mihomo/archive/refs/tags/v1.19.35.tar.gz
+Build instructions: https://github.com/MetaCubeX/mihomo/tree/v1.19.35
+'@
+$meow = [IO.File]::ReadAllText((Resolve-Path "$driver\LICENSE").Path)
+$gpl = [IO.File]::ReadAllText((Resolve-Path 'third-party\LICENSE.mihomo.txt').Path)
+[IO.File]::WriteAllText($notices, ($meow,$notice,$gpl -join "`r`n`r`n"), [Text.UTF8Encoding]::new($false))
 $files = [ordered]@{
   'clash-meow.exe' = $binary
   'meow.exe' = "$release\meow.exe"
   'wintun.dll' = "$driver\wintun.dll"
   'LICENSE.wintun.txt' = "$driver\LICENSE.wintun.txt"
-  'LICENSE.meow.txt' = "$driver\LICENSE"
+  'LICENSE.meow.txt' = $notices
   'config.yaml' = 'defaults\config.yaml'
   'README.md' = 'defaults\README.md'
 }

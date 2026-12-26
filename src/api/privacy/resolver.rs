@@ -85,7 +85,7 @@ pub(in crate::api) async fn change(
 ) -> Result<StatusCode, ApiError> {
     check_origin(&headers, &state)?;
     let next = Resolver::find(input.dns).ok_or_else(|| invalid("请选择列表中的加密 DNS"))?;
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     state.privacy.check_idle()?;
     if state.privacy.resolver() != next {
         next.save(&state.config_path)?;

@@ -2,6 +2,7 @@
 //! Caller holds config_change. The saved files remain the rollback source
 //! until the controller confirms both the relay order and the adapter state.
 use super::*;
+use crate::compat::Bridge;
 use crate::{app_routing::Routing, config::Config, proxy_chain::Chain};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
@@ -43,7 +44,8 @@ fn runtime_yaml(
     chain: &Chain,
     routing: &Routing,
     live: LiveTun,
-) -> anyhow::Result<String> {
+    previous: Option<&Bridge>,
+) -> anyhow::Result<(String, Option<Bridge>)> {
     let tun = config.tun.get_or_insert_with(Default::default);
     tun.enable = live.enable;
     // A fallback address chosen at enable time belongs to our own adapter.
@@ -51,7 +53,9 @@ fn runtime_yaml(
     if tun.enable && tun.inet4_address.is_none() {
         tun.inet4_address = live.address.filter(|v| v.is_string() || v.is_array());
     }
-    crate::app_routing::runtime_yaml(config, chain, routing)
+    let processes = crate::app_routing::apply_runtime(&mut config, chain, routing)?;
+    let bridge = Bridge::prepare(&mut config, previous)?;
+    Ok((crate::app_routing::document(&config, processes)?, bridge))
 }
 
 // PATCH changes only the mode on Meow's live tunnel. Existing connections,
@@ -94,6 +98,7 @@ pub(super) async fn apply_mode(state: &AppState, mode: &str, yaml: &str) -> Resu
 pub(super) struct Prepared {
     payload: String,
     tun: bool,
+    bridge: Option<Bridge>,
 }
 
 impl Prepared {
@@ -114,10 +119,11 @@ impl Prepared {
             && config.tun.as_ref().is_some_and(|tun| !tun.enable)
             && !chain.enabled
             && !routing.needs_rules(&config.mode)
+            && !crate::compat::needed(config)
         {
-            return Ok(Self::from_yaml(yaml, false));
+            return Ok(Self::from_yaml(yaml, false, None));
         }
-        Self::encode(config.clone(), chain, routing, live).await
+        Self::encode(state, config.clone(), chain, routing, live).await
     }
 
     pub(super) async fn new(
@@ -139,10 +145,11 @@ impl Prepared {
             return Ok(None);
         }
         let live = live_tun(state).await?;
-        Self::encode(config, chain, routing, live).await
+        Self::encode(state, config, chain, routing, live).await
     }
 
     async fn encode(
+        state: &AppState,
         config: Config,
         chain: &Chain,
         routing: Routing,
@@ -150,20 +157,23 @@ impl Prepared {
     ) -> Result<Option<Self>, ApiError> {
         let tun = live.enable;
         let selection = chain.clone();
+        let previous = state.meow.lock().await.bridge();
         tokio::task::spawn_blocking(move || {
-            runtime_yaml(config, &selection, &routing, live).map(|yaml| Self::from_yaml(&yaml, tun))
+            runtime_yaml(config, &selection, &routing, live, previous.as_ref())
+                .map(|(yaml, bridge)| Self::from_yaml(&yaml, tun, bridge))
         })
         .await
         .map_err(internal_error)?
         .map_err(internal_error)
     }
 
-    fn from_yaml(yaml: &str, tun: bool) -> Option<Self> {
+    fn from_yaml(yaml: &str, tun: bool, bridge: Option<Bridge>) -> Option<Self> {
         // Leave room for the JSON envelope under the controller's body limit.
         let bytes = base64::encoded_len(yaml.len(), true)?;
         (bytes + 64 < 2 * 1024 * 1024).then(|| Self {
             payload: STANDARD.encode(yaml),
             tun,
+            bridge,
         })
     }
 
@@ -209,6 +219,9 @@ impl Prepared {
             if tun_enabled(state).await? != self.tun {
                 return Err(internal_error("TUN 状态与设置不一致"));
             }
+            if let Some(warning) = self.bridge.as_ref().and_then(Bridge::warning) {
+                return Err(internal_error(warning));
+            }
             commit().map_err(internal_error)
         }
         .await;
@@ -237,6 +250,10 @@ impl Prepared {
                 "新配置未生效，已恢复上次配置，请检查端口和节点设置".into(),
             ));
         }
+        // Only publish the replacement after all checks and persistence.
+        // Release the old process outside of the controller lock.
+        let old = state.meow.lock().await.install_bridge(self.bridge);
+        drop(old);
         Ok(())
     }
 }
@@ -466,7 +483,7 @@ mod tests {
                 StatusCode::CONFLICT
             );
             release.notify_one();
-            let _done = state.config_change.lock().await;
+            let _done = state.config_change.write().await;
             assert!(!tun_enabled(&state).await.unwrap());
             assert!(state.tun.snapshot().pending.is_none());
         };
@@ -486,13 +503,15 @@ mod tests {
             hops: vec!["B".into(), "A".into()],
         };
         let tun = serde_json::json!({"enable":true, "inet4-address":"198.18.0.5/30"});
-        let yaml = runtime_yaml(
+        let (yaml, bridge) = runtime_yaml(
             config.clone(),
             &chain,
             &Routing::default(),
             serde_json::from_value(tun).unwrap(),
+            None,
         )
         .unwrap();
+        assert!(bridge.is_none());
         let raw: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(raw["tun"]["enable"], true);
         assert_eq!(raw["tun"]["inet4-address"], "198.18.0.5/30");

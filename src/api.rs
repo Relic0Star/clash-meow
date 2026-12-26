@@ -1,5 +1,5 @@
 mod accelerator;
-mod links;
+pub(crate) mod links;
 mod live_reload;
 mod preview;
 mod privacy;
@@ -37,7 +37,7 @@ pub struct ApiServer {
     accelerator: Arc<accelerator::Guard>,
     regions: Arc<std::sync::Mutex<regions::Cache>>,
     tun: Arc<crate::tun_state::TunState>,
-    config_change: Arc<tokio::sync::Mutex<()>>,
+    config_change: Arc<RwLock<()>>,
     pub host: String,
     pub port: u16,
     pub config: Arc<RwLock<crate::config::Config>>,
@@ -72,7 +72,7 @@ impl ApiServer {
             accelerator: Arc::new(accelerator::Guard::load(&config_path)),
             regions: Default::default(),
             tun: Arc::new(crate::tun_state::TunState::load(&config_path)),
-            config_change: Arc::new(tokio::sync::Mutex::new(())),
+            config_change: Arc::new(RwLock::new(())),
             host: host.to_string(),
             port,
             config: Arc::new(RwLock::new(config)),
@@ -138,7 +138,7 @@ impl ApiServer {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        let _guard = self.config_change.lock().await;
+        let _guard = self.config_change.write().await;
         let _ = crate::system_proxy::disable();
         let _ = suspend_tun(&self.app_state()).await;
         let stopped = self.meow.lock().await.stop().await;
@@ -353,7 +353,7 @@ struct AppState {
     accelerator: Arc<accelerator::Guard>,
     regions: Arc<std::sync::Mutex<regions::Cache>>,
     tun: Arc<crate::tun_state::TunState>,
-    config_change: Arc<tokio::sync::Mutex<()>>,
+    config_change: Arc<RwLock<()>>,
     config: Arc<RwLock<crate::config::Config>>,
     config_path: PathBuf,
     profiles: ProfileStore,
@@ -496,13 +496,13 @@ async fn get_system_proxy() -> ProxyResult {
 }
 
 async fn request_system_proxy(State(state): State<AppState>) -> ProxyResult {
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     accelerator::check_capture(&state).await?;
     set_system_proxy(&state, true).await
 }
 
 async fn release_system_proxy(State(state): State<AppState>) -> ProxyResult {
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     state.accelerator.remember_proxy(false);
     disable_system_proxy().await
 }
@@ -574,7 +574,7 @@ async fn launch_core(state: &AppState, restart: bool) -> Result<Json<serde_json:
             serde_json::json!({"status":"running","core":"meow-rs","healthy":true,"reloaded":false}),
         ));
     }
-    let guard = Arc::clone(&state.config_change).lock_owned().await;
+    let guard = Arc::clone(&state.config_change).write_owned().await;
     if !restart && state.privacy.active() && state.meow.lock().await.status() == Status::Running {
         return Ok(Json(
             serde_json::json!({"status":"running","core":"meow-rs","healthy":true,"reloaded":false}),
@@ -705,7 +705,7 @@ async fn probe_health(state: &AppState, timeout: Duration) -> (&'static str, boo
 async fn stop_core(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     state.privacy.check_idle()?;
     state.accelerator.remember_proxy(false);
     crate::system_proxy::disable().map_err(internal_error)?;
@@ -807,10 +807,10 @@ async fn toggle_tun(
         state
             .config_change
             .clone()
-            .try_lock_owned()
+            .try_write_owned()
             .map_err(|_| (StatusCode::CONFLICT, "正在应用配置，请稍后再操作".into()))?
     } else {
-        state.config_change.clone().lock_owned().await
+        state.config_change.clone().write_owned().await
     };
     state.privacy.check_idle()?;
     let target = toggle.enable;
@@ -866,7 +866,7 @@ async fn set_tun(state: &AppState, enable: bool) -> Result<(), ApiError> {
         if !service::available() {
             return Err((
                 StatusCode::FORBIDDEN,
-                "请在设置中安装或修复 TUN 服务".into(),
+                "请点击 TUN 旁的齿轮安装或修复服务".into(),
             ));
         }
         return service::enable(state).await;
@@ -1124,6 +1124,8 @@ struct RuntimeResponse {
     core: &'static str,
     healthy: bool,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compat_warning: Option<&'static str>,
     admin: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     protected: Option<bool>,
@@ -1170,10 +1172,12 @@ async fn ui_runtime(
     } else {
         None
     };
-    let logs = if query.logs {
-        Some(state.meow.lock().await.log_snapshot(query.since))
-    } else {
-        None
+    let (logs, compat_warning) = {
+        let core = state.meow.lock().await;
+        (
+            query.logs.then(|| core.log_snapshot(query.since)),
+            core.bridge().and_then(|b| b.warning()),
+        )
     };
     let delta = logs.as_ref().filter(|s| s.lines.is_some());
     // Display only. Privileged operations still check the current token directly.
@@ -1182,6 +1186,7 @@ async fn ui_runtime(
         core: status,
         healthy,
         error,
+        compat_warning,
         admin: *ADMIN.get_or_init(elevated),
         protected: protected.then_some(true),
         disconnected,
@@ -1211,7 +1216,7 @@ async fn checked_health(state: &AppState) -> (&'static str, bool, Option<String>
     let health = core_health(state).await;
     if health.0 == "error" {
         // A transient failed candidate must not release the active proxy lease during rollback.
-        if let Ok(_guard) = state.config_change.try_lock() {
+        if let Ok(_guard) = state.config_change.try_write() {
             if state.meow.lock().await.status() == Status::Error {
                 let _ = crate::system_proxy::disable();
             }
@@ -1308,7 +1313,7 @@ async fn delete_profile(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     state
         .profiles
         .delete(&id)
@@ -1333,7 +1338,7 @@ async fn patch_profile(
             transport::source(url)?;
         }
     }
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     // Metadata changes never replace the local YAML or restart a working core.
     state
         .profiles
@@ -1357,7 +1362,7 @@ async fn reorder_profiles(
     State(state): State<AppState>,
     Json(payload): Json<ReorderProfiles>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     state
         .profiles
         .reorder(&payload.active_id, &payload.over_id)
@@ -1401,7 +1406,7 @@ async fn refresh_usage(
     }
     let usage = crate::subscription::Usage::from_headers(response.headers(), &url);
     drop(response);
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     let current = state
         .profiles
         .list()
@@ -1453,7 +1458,7 @@ async fn update_profile(
     let response = fetch_subscription(&state, &url, Some(&options)).await?;
     let usage = crate::subscription::Usage::from_headers(response.headers(), &url);
     let source = normalize_profile(parse_subscription_response(response).await?).await?;
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     let current = state
         .profiles
         .list()
@@ -1503,7 +1508,7 @@ async fn save_profile_content(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let source = normalize_profile(payload.file_data.unwrap_or_default()).await?;
     let (file_data, config, skipped) = parse_profile(source).await?;
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     let profiles = state.profiles.list().map_err(internal_error)?;
     let profile = if let Some(id) = payload.uid.or(payload.id) {
         profiles.into_iter().find(|profile| profile.id == id)
@@ -1633,7 +1638,7 @@ async fn import_profile(
     let source = normalize_profile(text).await?;
     let (text, _, skipped) = parse_profile(source).await?;
     let name = payload.name.unwrap_or_else(|| "导入配置".into());
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     let id = state
         .profiles
         .create_validated(
@@ -1654,7 +1659,7 @@ async fn activate_profile(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     if crate::proxy_chain::Chain::load(&state.config_path)
         .map_err(internal_error)?
         .enabled
@@ -1712,7 +1717,7 @@ async fn patch_settings(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Read and merge under the same lock as profile changes. Never send the subscription
     // through the WebView just to change a switch.
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     let current = state.config.read().await;
     let mode_only = patch.mode.is_some()
         && patch.port.is_none()
@@ -1799,7 +1804,7 @@ async fn apply_config(
     config: crate::config::Config,
     source: ConfigSource,
 ) -> Result<bool, ApiError> {
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     apply_config_locked(state, config, source).await
 }
 
@@ -2166,6 +2171,34 @@ async fn core_version(
     core_json(state, "/version").await
 }
 async fn core_proxies(state: State<AppState>) -> Result<axum::response::Response, ApiError> {
+    let types: Vec<_> = state
+        .config
+        .read()
+        .await
+        .proxies
+        .iter()
+        .flatten()
+        .filter(|p| crate::compat::kind(&p.proxy_type))
+        .map(|p| {
+            (
+                p.name.clone(),
+                match p.proxy_type.as_str() {
+                    "tuic" => "TUIC",
+                    "ssr" => "ShadowsocksR",
+                    _ => "Hysteria",
+                },
+            )
+        })
+        .collect();
+    if !types.is_empty() {
+        let Json(mut value) = core_json(state, "/proxies").await?;
+        for (name, ty) in types {
+            if let Some(proxy) = value["proxies"].get_mut(&name) {
+                proxy["type"] = ty.into();
+            }
+        }
+        return Ok(Json(value).into_response());
+    }
     forward_snapshot(state, "/proxies").await
 }
 async fn core_groups(
@@ -2306,13 +2339,44 @@ struct DelayQuery {
 
 // Register both single tests and batches before opening a controller request.
 // A change invalidates these receivers even if the node name stays the same.
+// Simultaneous registrations are readers. The guard only spans registration,
+// so no network round trip can delay a pending configuration write.
 async fn probe_session(state: &AppState) -> Result<tokio::sync::watch::Receiver<()>, ApiError> {
     let _guard = state
         .config_change
-        .try_lock()
+        .try_read()
         .map_err(|_| (StatusCode::CONFLICT, "正在应用配置，请稍后再操作".into()))?;
     state.privacy.check_idle()?;
     Ok(state.meow.lock().await.probe_session())
+}
+
+#[tokio::test]
+async fn simultaneous_probes_are_readers_and_configuration_writes_cancel_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = ApiServer::new(
+        "127.0.0.1",
+        0,
+        Default::default(),
+        dir.path().join("config.yaml"),
+        "",
+    )
+    .app_state();
+    let registering = state.config_change.read().await;
+    let mut first = probe_session(&state).await.unwrap();
+    let mut second = probe_session(&state).await.unwrap();
+    assert!(state.config_change.try_write().is_err());
+    drop(registering);
+    let change = state.config_change.try_write().unwrap();
+    assert_eq!(
+        probe_session(&state).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    state.meow.lock().await.cancel_probes();
+    drop(change);
+    assert!(first.has_changed().unwrap() && second.has_changed().unwrap());
+    first.changed().await.unwrap();
+    second.changed().await.unwrap();
+    assert!(!probe_session(&state).await.unwrap().has_changed().unwrap());
 }
 
 async fn core_proxy_delay(
@@ -2548,7 +2612,7 @@ async fn update_proxy_chain(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Finish rollback even if the WebView navigates away mid-restart.
     tokio::spawn(async move {
-        let _guard = state.config_change.lock().await;
+        let _guard = state.config_change.write().await;
         state.privacy.check_idle()?;
         let previous =
             crate::proxy_chain::Chain::load(&state.config_path).map_err(internal_error)?;
@@ -2617,7 +2681,7 @@ async fn update_app_routing(
 ) -> Result<Json<crate::app_routing::Routing>, ApiError> {
     next.validate()
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let _guard = state.config_change.lock().await;
+    let _guard = state.config_change.write().await;
     state.privacy.check_idle()?;
     let previous = crate::app_routing::Routing::load(&state.config_path).map_err(internal_error)?;
     if previous == next {

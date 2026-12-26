@@ -88,14 +88,42 @@
 
 ## 订阅格式和节点协议
 
+### 导入其他客户端的节点
+
+可以在「订阅 → 本地配置」选择 JSON 文件或粘贴内容，也可以添加返回以下格式的 HTTPS 订阅。转换在本机完成，更新时会重新转换。只有节点的订阅会生成 MEOW-SELECT 选择组。
+
+- **sing-box JSON**　从 `outbounds` 中提取静态 Shadowsocks、HTTP / HTTPS、SOCKS5、VMess、VLESS、Trojan、AnyTLS、TUIC v5、Hysteria 1 和 Hysteria2 节点。支持相应协议的部分 TLS、WebSocket、VLESS gRPC、HTTPUpgrade、Reality 和 Hysteria 端口范围。不会导入原来的入站、DNS、路由或选择组。依赖其他出站的节点、要求跳过证书验证或包含无法转换选项的节点会跳过。需要保留原分流规则时请使用 Clash YAML。
+- **Shadowsocks SIP008 v1**　支持含 `version: 1` 和 `servers` 数组的 JSON，读取 `remarks` 作为节点名。只接受内置的兼容插件，不会执行订阅中指定的外部程序。
+- **更多分享链接**　VMess 除 Base64 JSON 外，还支持 `vmess://UUID@服务器:443?security=tls&encryption=auto&type=ws&path=%2Fws`。SOCKS5 支持将整个 `用户名:密码@服务器:端口` 编码为 Base64。VLESS 可保留内核支持的 `encryption=mlkem768x25519plus.…` 参数，需服务端已配置相同协议。
+- **MASQUE**　除 YAML 外，Clash Meow 也接受 `masque://客户端私钥@服务器:443?publicKey=服务端公钥&address=10.8.0.2%2F32&network=quic`。使用内核支持的 P-256 DER 私钥和 SPKI 公钥，先进行 Base64 编码，再对特殊字符做 URL 编码。可填写双栈隧道地址、`sni`、`mtu` 和 `congestion-controller`。这是本客户端支持的链接写法，不能直接导入任意服务商的配对码。
+
+### 其他支持范围与限制
+
 - 「添加订阅」填写服务商的 HTTPS 订阅地址。「本地配置」可粘贴 Clash YAML、每行一个节点链接，或由链接字符串组成的 JSON / YAML 数组，也可以选文件。两种入口都支持标准和 URL 安全型 Base64，允许换行和省略末尾填充。远程订阅支持 HTTP gzip 压缩，下载与解压后的内容均有 32 MiB 上限。
 - 分享链接支持 Shadowsocks（SIP002 和旧式 Base64）、VMess（Base64 JSON，TCP 或 WebSocket）、VLESS、Trojan（TCP 或 WebSocket）、Hysteria2（含 hy2）、AnyTLS、HTTP、HTTPS 和 SOCKS5。HTTP(S) 代理链接需明确指定端口，放在本地配置或订阅正文中。
 - VLESS 支持 XHTTP 的 `stream-one` 模式。Hysteria2 可在端口位置填写 `443,5000-5100` 或使用 `ports` 参数，可选 `hopInterval=15s`。SOCKS5 支持 Base64 用户名密码和使用 TLS 的 `socks5s://` 链接。
 - TrustTunnel 支持 Clash YAML 和 `trusttunnel://用户名:密码@服务器:端口?sni=域名` 形式的链接。默认使用 HTTP/2，HTTP/3 使用 `quic=true`，如显式指定 ALPN，需分别使用 h2 或 h3。其他客户端的专用配置码不能直接作为上述链接导入。
 - Snell 链接使用 `snell://密钥@服务器:端口?version=4`，支持 v3 至 v6，默认 v4。WireGuard 链接使用 `wireguard://私钥@服务器:端口?publickey=公钥&address=10.7.0.2%2F32`，也接受 `wg://`。支持双栈地址、预共享密钥、reserved、MTU 和 keepalive。链接中的特殊字符需进行 URL 编码。
 - Clash YAML 还可使用 Snell、WireGuard、MASQUE 等内核支持的节点。保留完整配置的原有策略组和规则。只有节点的列表会生成 MEOW-SELECT 手动选择组和一条指向该组的 MATCH 规则，重名节点会自动编号。没有监听端口时沿用当前本机监听设置。
-- 部分传输参数有版本限制。TUIC、SSR 和 Hysteria 1 暂不支持。混合分享链接会提示跳过的条数，要求关闭证书校验的分享链接也会跳过。完全无法解析时不会替换原订阅。自动生成的选择组使用内核严格校验，若某个节点仍无法加载，活动配置更新会回滚。
-- 分享链接只在本机转换，保存后的配置仍含节点凭据，请勿分享。普通节点导入成功并不表示可用于链式代理或安全保护，各页面会单独检查。实际连通性请在「代理节点」测速确认。
+- 部分传输参数有版本限制。混合分享链接会提示跳过的条数，要求关闭证书校验的分享链接也会跳过。完全无法解析时不会替换原订阅。自动生成的选择组使用内核严格校验，若某个节点仍无法加载，活动配置更新会回滚。
+
+### 兼容节点
+
+可导入 Clash YAML 的静态 `proxies`、纯节点列表和以下分享链接。导入后可在代理页选择节点和测速。
+
+- **TUIC v5** 使用 `tuic://UUID:密码@服务器:443?sni=域名&alpn=h3`。v4 使用 `tuic-v4://令牌@服务器:443` 或在 `tuic://` 令牌链接里加 `version=4`。YAML 里分别填写 `uuid` 和 `password`，或单独填写 `token`。
+- **Hysteria 1** 使用 `hysteria://服务器:443?auth=密码&upmbps=20&downmbps=100&peer=域名`，也可使用 `hy://`。请按服务配置填写上行及下行带宽。YAML 中明文密码对应 `auth-str`，Base64 编码值对应 `auth`。Hysteria2 仍通过 Meow 原生连接。
+- **SSR** 使用标准 Base64 编码的 `ssr://` 链接或 `type: ssr`。支持 origin、auth_sha1_v4、auth_aes128_md5、auth_aes128_sha1、auth_chain_a/b 和部分旧式流加密组合。导入时不会替换服务端要求的加密方式。
+
+TUIC v5 和 Hysteria 1 也可从 sing-box JSON 导入。链接中的密码和特殊字符需要 URL 编码。要求关闭证书验证或读取本地证书文件的配置不能导入。
+
+含上述节点的活动配置会启动一个共用的 `meow-compat.exe`，使用内置的 Mihomo v1.19.35。监听端口等设置兼容时，切换订阅可保留 Meow 主进程和 TUN。只修改节点名称、顺序或分组时会复用兼容进程。连接参数变化时先准备新出口，再加载规则。已有连接仍可能因规则或出口变化而中断。切回普通订阅会退出兼容进程。
+
+如果兼容进程意外退出，客户端会自动重试。连续失败后，界面会提示重启内核，此时仍可选择可用的原生节点。Windows 切换默认网卡时，客户端会重新核对兼容节点使用的 IPv4 和 IPv6 出口。
+
+动态 `proxy-providers`、链式代理跳点和安全模式出口暂不支持这三类节点。普通权限使用 TUN 时，请在安装时勾选安装 TUN 服务。旧版服务无法连接时，请先关闭安全模式和 TUN，再点击 TUN 旁的齿轮选择「修复服务」。
+
+分享链接只在本机转换，保存后的配置仍含节点凭据，请勿分享。普通节点导入成功并不表示可用于链式代理或安全保护，各页面会单独检查。实际连通性请在「代理节点」测速确认。
 
 ## 大订阅和节点列表
 

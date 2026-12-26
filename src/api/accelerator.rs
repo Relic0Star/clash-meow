@@ -114,7 +114,7 @@ pub(super) async fn update(
     State(state): State<AppState>,
     Json(Choice { mode }): Json<Choice>,
 ) -> Result<Json<Snapshot>, ApiError> {
-    let _lock = state.config_change.lock().await;
+    let _lock = state.config_change.write().await;
     state.privacy.check_idle()?;
     if mode != Mode::Off
         && crate::app_routing::Routing::load(&state.config_path)
@@ -287,7 +287,7 @@ pub(super) async fn watch_routes(state: &AppState) {
             }
             _ = tokio::time::sleep(Duration::from_secs(if fast { 2 } else { 15 })) => {}
         }
-        let _lock = state.config_change.lock().await;
+        let _lock = state.config_change.write().await;
         if state.accelerator.snapshot() != current {
             continue;
         }

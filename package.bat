@@ -1,7 +1,8 @@
 @echo off
 setlocal
+set "PSModulePath="
 cd /d "%~dp0"
-cargo build --release --locked --target x86_64-pc-windows-msvc
+call "%~dp0build.bat"
 if errorlevel 1 exit /b 1
 powershell -NoProfile -File "%~dp0package-windows.ps1"
 exit /b %errorlevel%

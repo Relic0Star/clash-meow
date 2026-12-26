@@ -335,7 +335,7 @@ pub(crate) fn manage(install: bool, owner_arg: Option<String>) -> Result<()> {
 }
 
 // A service crash must not leave an orphaned privileged kernel or adapter.
-pub(super) fn job(child: &std::process::Child) -> Result<OwnedHandle> {
+pub(crate) fn job(child: &std::process::Child) -> Result<OwnedHandle> {
     unsafe {
         let raw = CreateJobObjectW(null(), null());
         ensure!(!raw.is_null());
@@ -354,7 +354,7 @@ pub(super) fn job(child: &std::process::Child) -> Result<OwnedHandle> {
 }
 
 // Ensure a different local listener cannot collect a privileged bearer token.
-pub(super) fn owns_listener(pid: u32, port: u16) -> bool {
+pub(crate) fn owns_listener(pid: u32, port: u16) -> bool {
     use windows::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
     };
