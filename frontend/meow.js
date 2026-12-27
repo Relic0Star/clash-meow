@@ -12,6 +12,8 @@ const paths={
  external:'M14 4h6v6M20 4 10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5',
  globe:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2c-5 5-5 15 0 20 5-5 5-15 0-20Z',
  download:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
+ moon:'M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z',
+ sun:'M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
  home:'M3 10 12 3 21 10V21H15V14H9V21H3Z',
  chain:'M5 3a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5ZM19 16a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5ZM8 5.5h8.5a3.25 3.25 0 0 1 0 6.5h-9a3.25 3.25 0 0 0 0 6.5H16',
  nodes:'M3 6h18v5H3zM3 15h18v5H3zM7 8.5h1M7 17.5h1',
@@ -26,7 +28,11 @@ const paths={
 };
 const icon=k=>`<svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="${paths[k]}"/></svg>`;
 const art=`<svg class="art" viewBox="0 0 540 230" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
-<circle cx="438" cy="72" r="37" fill="#ffdbac"/><path fill="#fff" opacity=".5" d="M348 84q12-9 25-8 16-20 37-3 21-4 34 11z"/>
+<circle cx="438" cy="72" r="37" fill="#ffdbac"/>
+<g class="moonlight" fill="#ffe7b6"><path d="M450 39a35 35 0 1 0 21 53 31 31 0 0 1-21-53Z"/>
+<path d="M357 38l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM495 21l1.5 4.5 4.5 1.5-4.5 1.5-1.5 4.5-1.5-4.5-4.5-1.5 4.5-1.5z"/>
+<circle cx="313" cy="30" r="1.6"/><circle cx="385" cy="68" r="1.5"/><circle cx="405" cy="20" r="1.8"/><circle cx="270" cy="73" r="1.4"/></g>
+<path fill="#fff" opacity=".5" d="M348 84q12-9 25-8 16-20 37-3 21-4 34 11z"/>
 <path fill="#a5d9d2" d="M113 215 300 108l35 13 45-25 40 18 93-60 32 13v166H92Z"/>
 <path fill="#70bab3" d="M130 230 319 144 366 158 446 110 476 118 540 86v144Z"/>
 <path fill="#419990" d="M222 230Q320 190 380 187T540 117v113Z"/>
@@ -42,10 +48,19 @@ const delays=new Map(), group=()=>groups.find(g=>g.name===groupName)||groups[0];
 const notice=(t,source='')=>{clearTimeout(timer);$('toast').dataset.source=source;$('toast').textContent=clean(t);$('toast').hidden=false;$('toast').classList.remove('leaving');
  timer=setTimeout(()=>{$('toast').classList.add('leaving');timer=setTimeout(()=>$('toast').hidden=true,165)},4250)};
 const searching=s=>String(s).toLowerCase().includes(query.trim().toLowerCase());
+function paintNight(){
+ const night=document.documentElement.classList.contains('night'),shortcut=$('nightShortcut');
+ shortcut.innerHTML=icon(night?'sun':'moon');
+ shortcut.title=tr(night?'切换到浅色模式':'切换到夜间模式');
+ shortcut.setAttribute('aria-label',tr('夜间模式'));
+ shortcut.setAttribute('aria-pressed',String(night));
+ document.querySelector('[data-action=nightMode]')?.setAttribute('aria-checked',String(night));
+}
 function translateShell(){
  names=pageTitles();
  $('nav').innerHTML=Object.keys(names).slice(0,-1).map(k=>btn(k,icon(k)+names[k])).join('');
  $('settings').innerHTML=icon('settings')+names.settings;
+ paintNight();
  for(const b of document.querySelectorAll('aside button[data-action]'))if(names[b.dataset.action])b.title=names[b.dataset.action];
  $('languageShortcut').innerHTML=icon('globe');
  $('languageShortcut').title=tr('界面语言')+' · Language';
@@ -108,6 +123,8 @@ function updatePanel(){
   <button data-action="checkVersion">${icon('refresh')}${tr('检查更新')}</button></div></div>
   <div class="line"><div class="tools"><span class="tile">${icon('globe')}</span>${tr('界面语言')}</div>
   ${btn('language',languages[document.documentElement.lang]+icon('more'))}</div>
+  <div class="line"><div class="tools"><span class="tile">${icon('moon')}</span>${tr('夜间模式')}</div>
+  <button role="switch" class="switch" data-action="nightMode" aria-label="${tr('夜间模式')}" aria-checked="${document.documentElement.classList.contains('night')}"></button></div>
   <div class="line"><div class="tools"><span class="tile">${icon('power')}</span><div>${tr('开机自启动')}<small>${tr(cfg.autostart==null?'无法读取开机自启动设置':'登录 Windows 后自动启动到系统托盘')}</small></div></div>
   <button role="switch" class="switch" data-action="autostart" aria-label="${tr('开机自启动')}" aria-checked="${!!cfg.autostart}" ${cfg.autostart==null?'disabled':''}></button></div>
   <div class="line repoRow"><div class="tools"><span class="tile">${icon('external')}</span><div><strong>GitHub</strong><small>Relic0Star/clash-meow</small></div></div>
@@ -1427,6 +1444,17 @@ async function action(a,v){
  }
  if(a==='more'){limit+=200;return renderList()}
  if(a==='restart'){cancelProbes();await invoke('restart_core');resetTests();return refresh()}
+ if(a==='nightMode'||a==='nightShortcut'){
+  const night=document.documentElement.classList.toggle('night');
+  paintNight();
+  try{await send('/api/night-mode','PUT',night)}
+  catch{
+   document.documentElement.classList.toggle('night',!night);
+   paintNight();
+   notice(tr('无法保存夜间模式设置'));
+  }
+  return;
+ }
  if(a==='autostart'){
   cfg.autostart=await send('/api/autostart','PUT',!cfg.autostart);
   document.querySelector('[data-action=autostart]')?.setAttribute('aria-checked',String(cfg.autostart));

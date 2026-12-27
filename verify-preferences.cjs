@@ -41,6 +41,9 @@ async function freePort(){
   const invalid=await fetch(origin+'/api/language',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify('invalid')});
   assert.equal(invalid.status,422);
   const startupUrl=origin+'/api/autostart';
+  const nightUrl=origin+'/api/night-mode';
+  assert.equal((await fetch(nightUrl,{method:'PUT',headers:{'content-type':'application/json',origin:'https://example.invalid'},body:'true'})).status,403);
+  assert.equal((await fetch(nightUrl,{method:'PUT',headers:{'content-type':'application/json',origin},body:'"true"'})).status,422);
   const rejected=await fetch(startupUrl,{method:'PUT',headers:{'content-type':'application/json',origin:'https://example.invalid'},body:'false'});
   assert.equal(rejected.status,403);
   assert.equal((await fetch(startupUrl,{method:'PUT',headers:{'content-type':'application/json',origin},body:'{"path":"other.exe"}'})).status,422);
@@ -82,6 +85,23 @@ async function freePort(){
   await go('snooze');assert.ok(await p.locator('#updateBanner').isHidden());
   await go('settings');assert.equal(await p.locator('.preferences [data-action=release]').isVisible(),true);
   const startup=p.locator('[data-action=autostart]');
+  const night=p.locator('[data-action=nightMode]');
+  const shortcut=p.locator('#nightShortcut');
+  const dark=()=>p.evaluate(()=>getComputedStyle(document.documentElement).colorScheme==='dark');
+  assert.equal(await dark(),false);
+  assert.equal(await night.getAttribute('aria-checked'),'false');
+  assert.equal(await shortcut.getAttribute('title'),'切换到夜间模式');
+  await night.focus();await p.keyboard.press('Space');await wait();
+  assert.equal(await dark(),true);assert.equal(await night.getAttribute('aria-checked'),'true');
+  assert.equal(await shortcut.getAttribute('title'),'切换到浅色模式');
+  await go('nightShortcut');assert.equal(await night.getAttribute('aria-checked'),'false');
+  await go('nightShortcut');assert.equal(await night.getAttribute('aria-checked'),'true');
+  assert.match(await (await api('/')).text(),/<html lang="zh-CN" class="night">/);
+  await screenshot('night-settings');
+  await p.route('**/api/night-mode',r=>r.fulfill({status:500}),{times:1});
+  await go('nightMode');assert.equal(await dark(),true);assert.equal(await night.getAttribute('aria-checked'),'true');
+  assert.equal(await shortcut.getAttribute('aria-pressed'),'true');
+  assert.equal(await p.innerText('#toast'),'无法保存夜间模式设置');
   const initial=(await (await api('/api/ui/settings')).json()).autostart;
   assert.equal(typeof initial,'boolean');
   assert.equal(await startup.getAttribute('aria-checked'),String(initial));
@@ -128,9 +148,13 @@ async function freePort(){
   ]}}));
   for(const [code,title] of [['en','Overview'],['ja','概要'],['zh-TW','概覽'],['zh-CN','概览']]){
    if(code!=='en')await lang(code);
-   for(const a of ['home','nodes','profiles','apps','security','connections','rules','logs','settings']){
+   assert(await p.locator('.footNav').evaluate(e=>[...e.children].every(b=>b.scrollWidth<=b.clientWidth+1&&b.getBoundingClientRect().right<=e.getBoundingClientRect().right+1)),code+' sidebar fit');
+   for(const a of ['home','nodes','chain','profiles','apps','security','connections','rules','logs','settings']){
     await go(a);if(a==='home'){assert.equal(await p.innerText('#heading'),title);await screenshot(code+'-home')}
     assert.equal(await p.locator('main').evaluate(e=>e.scrollWidth<=e.clientWidth+1),true,code+' layout '+a);
+    assert(await dark(),code+' night mode '+a);
+    if(a==='settings')assert.equal(await night.evaluate(b=>getComputedStyle(b).paddingInlineStart),'3px',code+' switch thumb fit');
+    if(code==='zh-CN'&&['security','chain','settings'].includes(a))await screenshot('night-'+a);
     if(code==='en'){
      const interfaceText=await p.locator('body').innerText();
      const residual=interfaceText.replaceAll('默认配置','').replaceAll('自动选择','').replaceAll('节点选择','').match(/[\u4e00-\u9fff]{2,}/g);
@@ -185,6 +209,7 @@ async function freePort(){
   phase='verifying';await p.waitForFunction(()=>document.querySelector('#checkStatus').innerText.includes('正在校验'));
   phase='ready';await p.waitForFunction(()=>document.querySelector('#checkStatus').innerText.includes('已就绪'));
   await p.reload();await wait();await go('settings');
+  assert(await dark());assert.equal(await night.getAttribute('aria-checked'),'true');
   await p.waitForFunction(()=>document.querySelector('.preferences [data-action=release]').textContent==='重启并更新');
   await go('release');await go('cancel');assert.equal(installs,0);
   await go('release');await p.locator('#confirm').click();await wait();
@@ -217,6 +242,14 @@ async function freePort(){
   await go('settings');
   assert.equal(await p.getAttribute('html','lang'),'ja');assert.equal(await p.innerText('#heading'),'設定');
   assert.ok((await p.innerText('.preferences')).includes('更新を確認'));
+  assert(await dark());assert.equal(await night.getAttribute('aria-label'),'夜間モード');
+  await go('home');const chart=await p.locator('.chart').elementHandle();
+  await go('nightShortcut');assert.equal(await dark(),false);
+  assert(await chart.evaluate(e=>e.isConnected),'theme change rebuilt the overview');
+  await go('nightShortcut');await go('settings');assert.equal(await night.getAttribute('aria-checked'),'true');
+  await go('nightMode');assert.equal(await dark(),false);
+  await p.reload();await wait();assert.equal(await dark(),false);
+  console.log('PASS night mode, keyboard, failed save rollback, all pages, restart and light mode restore');
   assert.deepEqual(errors,[]);console.log('PASS repository, in-app download, verification, retry, restart confirmation, automatic and manual checks, offline, navigation, update notice, language picker, four locales, restart persistence');
  } finally {
   await browser?.close();await stop();

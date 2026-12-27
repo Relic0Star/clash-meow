@@ -203,6 +203,7 @@ impl ApiServer {
             .route("/*path", any(serve_frontend_file))
             .route("/health", get(health))
             .route("/api/language", axum::routing::put(set_language))
+            .route("/api/night-mode", axum::routing::put(set_night_mode))
             .route("/api/autostart", axum::routing::put(set_autostart))
             .route(
                 "/api/updates/check",
@@ -420,7 +421,35 @@ async fn set_language(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn index() -> Html<String> {
+fn night_path(state: &AppState) -> PathBuf {
+    state
+        .config_path
+        .with_file_name("data")
+        .join("night-mode.json")
+}
+
+async fn set_night_mode(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(enabled): Json<bool>,
+) -> Result<StatusCode, ApiError> {
+    if !privacy::local_origin(&headers, state.manager_port) {
+        return Err((StatusCode::FORBIDDEN, "请从本机设置页面操作".into()));
+    }
+    ProfileStore::write_atomic(
+        &night_path(&state),
+        if enabled { b"true" } else { b"false" },
+    )
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "无法保存夜间模式设置".into(),
+        )
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn index(State(state): State<AppState>) -> Html<String> {
     let path = std::env::current_exe().ok().and_then(|exe| {
         exe.parent()
             .map(|parent| parent.join("frontend/index.html"))
@@ -431,9 +460,17 @@ async fn index() -> Html<String> {
             .unwrap_or_else(|_| EMBEDDED_FRONTEND.to_owned()),
         None => EMBEDDED_FRONTEND.to_owned(),
     };
+    // Apply the saved palette before the WebView paints its first frame.
+    let night = tokio::fs::read(night_path(&state))
+        .await
+        .is_ok_and(|v| v == b"true");
     html = html.replacen(
         "lang=\"zh-CN\"",
-        &format!("lang=\"{}\"", crate::language::current().code()),
+        &format!(
+            "lang=\"{}\"{}",
+            crate::language::current().code(),
+            if night { " class=\"night\"" } else { "" }
+        ),
         1,
     );
     if let Some(pos) = html.find("</head>") {

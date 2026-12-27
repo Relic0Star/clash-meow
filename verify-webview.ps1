@@ -58,14 +58,19 @@ try{
  foreach($name in 'clash-meow.exe','meow.exe','wintun.dll'){Copy-Item -LiteralPath "$source\$name" -Destination $work}
  $null=New-Item -Path "$work\frontend" -ItemType Directory
  foreach($name in 'index.html','meow.js','meow.css','i18n.js','tauri-bridge.js'){Copy-Item -LiteralPath "$source\frontend\$name" -Destination "$work\frontend"}
- # Record that the real UI has painted. Skip online release checks in this fixture.
+ # Require the saved theme on first paint and each subsequent tray restore.
+ $null=New-Item -Path "$work\data" -ItemType Directory
+ [IO.File]::WriteAllText("$work\data\night-mode.json",'true')
  $script=@'
 ;(()=>{
  const real=window.fetch;
  window.fetch=(url,...args)=>String(url).includes('/api/updates/check')?Promise.resolve(Response.json({available:false})):real(url,...args);
  const check=setInterval(()=>{
   if(window.__MEOW_DESKTOP__ && document.getElementById('stats') && document.getElementById('dot')?.classList.contains('online')){
-   clearInterval(check);window.__MEOW__.send('/api/language','PUT','zh-CN');
+   clearInterval(check);
+   if(getComputedStyle(document.documentElement).colorScheme==='dark' &&
+      document.getElementById('nightShortcut')?.getAttribute('aria-pressed')==='true')
+    window.__MEOW__.send('/api/language','PUT','zh-CN');
   }
  },100);
 })();
@@ -122,7 +127,7 @@ try{
  [MeowWindowCheck]::Send($app.Id,$tray,0x111,1001)
  Wait-MeowCondition {(Test-Path -LiteralPath $paint) -and [MeowWindowCheck]::IsWindowVisible($main)} 'immediate reopen'
  Test-MeowConnection 2
- 'PASS immediate close and reopen'
+ 'PASS immediate close and reopen with saved night mode'
  foreach($i in 1..3){
   $before=@(Get-MeowBrowserProcesses)
   if($before.Count -lt 1 -or [MeowWindowCheck]::Views($main) -ne 1){throw 'Expected one visible WebView and its private processes'}

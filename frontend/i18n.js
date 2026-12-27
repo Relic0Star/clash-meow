@@ -4,6 +4,10 @@
 const languages={'zh-CN':'简体中文','zh-TW':'繁體中文',en:'English',ja:'日本語'};
 const columns={en:0,ja:1,'zh-TW':2};
 const catalog={
+ "夜间模式": ["Night mode","夜間モード","夜間模式"],
+ "切换到夜间模式": ["Switch to night mode","夜間モードに切り替え","切換到夜間模式"],
+ "切换到浅色模式": ["Switch to light mode","ライトモードに切り替え","切換到淺色模式"],
+ "无法保存夜间模式设置": ["Could not save the night mode setting","夜間モードの設定を保存できませんでした","無法儲存夜間模式設定"],
  "自定义规则": ["Custom rules","カスタムルール","自訂規則"],
  "添加规则": ["Add rule","ルールを追加","新增規則"],
  "编辑规则": ["Edit rule","ルールを編集","編輯規則"],
