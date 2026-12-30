@@ -819,6 +819,10 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
                         if n != size {
                             return Err(format!("upstream write {dst_addr}: short write {n}/{size}"));
                         }
+                        #[cfg(windows)]
+                        if let Some(fast) = writer.as_mut() {
+                            fast.requested();
+                        }
                         pending = initial.next();
                         deadline = next_deadline(udp_timeout);
                     }
@@ -829,7 +833,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
                         // a later reply cannot overtake a queued datagram.
                         #[cfg(windows)]
                         if let Some(fast) = &writer {
-                            if fast.send(&buf[..n], dst, src) {
+                            if fast.send(&buf[..n], dst, src).await {
                                 last_activity.store(activity_ms(), Ordering::Relaxed);
                                 deadline = next_deadline(udp_timeout);
                                 continue;

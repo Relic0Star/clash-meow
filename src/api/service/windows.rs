@@ -28,9 +28,28 @@ use windows_sys::Win32::{
     UI::Shell::*,
 };
 
-const KERNEL: &str = "9B256254FF65F344C9D8920D499DE5A518E1545EA7CAAF355F467C91C85BD866";
+const KERNEL: &str = "71DD5B267AD592CD344639B7B6B365DC26BB2F4ED1882A59DAA616106B256BE1";
 const DRIVER: &str = "E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE";
 const HOST: &str = "ClashMeowService.exe";
+
+pub(crate) fn matches_bundle(pair: &str) -> bool {
+    pair.split_once(':') == Some((KERNEL, DRIVER))
+}
+
+#[test]
+fn package_check_requires_both_compiled_service_pins() {
+    assert!(matches_bundle(&format!("{KERNEL}:{DRIVER}")));
+    for wrong in [
+        format!("{KERNEL}:{KERNEL}"),
+        format!("{DRIVER}:{DRIVER}"),
+        format!("{DRIVER}:{KERNEL}"),
+        format!("{KERNEL}:{DRIVER}:extra"),
+        KERNEL.to_owned(),
+    ] {
+        assert!(!matches_bundle(&wrong));
+    }
+}
+
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }

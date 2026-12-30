@@ -19,6 +19,7 @@ const DISK: Error = (
 );
 const BUSY: Error = (StatusCode::CONFLICT, "更新状态已变化，请重新检查");
 const FAILED: Error = (StatusCode::BAD_GATEWAY, "下载失败，请检查网络后重试");
+const TRANSIENT: Error = (StatusCode::SERVICE_UNAVAILABLE, FAILED.1);
 const RESTART: Error = (StatusCode::CONFLICT, "请在桌面客户端中安装更新");
 const RESUME: &str = "CLASH_MEOW_RESTORE_PROXY";
 const CLEANUP: &str = "CLASH_MEOW_OLD_IMAGE";
@@ -88,26 +89,52 @@ fn allowed(url: &url::Url) -> bool {
         )
 }
 
+fn response_error(response: &reqwest::Response) -> Error {
+    if matches!(
+        response.status(),
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    ) && !response
+        .headers()
+        .contains_key(reqwest::header::RETRY_AFTER)
+    {
+        TRANSIENT
+    } else {
+        FAILED
+    }
+}
+
 pub(super) async fn get_asset(
     client: &reqwest::Client,
     mut url: url::Url,
     timeout: Duration,
+    offset: u64,
 ) -> Result<reqwest::Response, Error> {
     for _ in 0..4 {
         if !allowed(&url) {
             return Err(CORRUPT);
         }
-        let response = client
-            .get(url.clone())
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|_| FAILED)?;
-        if response.status() == StatusCode::OK {
+        let mut request = client.get(url.clone()).timeout(timeout);
+        if offset > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        let response = request.send().await.map_err(|e| {
+            if e.is_request() || e.is_timeout() || e.is_connect() {
+                TRANSIENT
+            } else {
+                FAILED
+            }
+        })?;
+        if response.status() == StatusCode::OK
+            || (offset > 0 && response.status() == StatusCode::PARTIAL_CONTENT)
+        {
             return Ok(response);
         }
         if !response.status().is_redirection() {
-            return Err(FAILED);
+            return Err(response_error(&response));
         }
         let next = response
             .headers()
@@ -126,42 +153,91 @@ fn root() -> Result<PathBuf, Error> {
         .ok_or(DISK)
 }
 
-async fn receive(
-    mut response: reqwest::Response,
-    size: u64,
+async fn receive<F: std::future::Future<Output = Result<reqwest::Response, Error>>>(
+    mut open: impl FnMut(u64) -> F,
+    mut size: Option<u64>,
     digest: &str,
-    root: PathBuf,
-) -> Result<package::Stage, Error> {
-    if response.content_length().is_some_and(|n| n != size) {
-        return Err(CORRUPT);
-    }
+    root: &Path,
+) -> Result<std::fs::File, Error> {
     use tokio::io::AsyncWriteExt;
-    let mut file = tokio::io::BufWriter::with_capacity(
-        256 * 1024,
-        tokio::fs::File::from_std(tempfile::tempfile_in(&root).map_err(|_| DISK)?),
-    );
+    let create = || -> Result<_, Error> {
+        Ok(tokio::io::BufWriter::with_capacity(
+            256 * 1024,
+            tokio::fs::File::from_std(tempfile::tempfile_in(root).map_err(|_| DISK)?),
+        ))
+    };
+    let mut file = create()?;
     let mut hash = Sha256::new();
     let mut received = 0;
-    while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
-        received += chunk.len() as u64;
-        if received > size {
+    // One retry budget for the entire archive, including the first GET.
+    // Reopen the canonical release URL, never a cached signed redirect.
+    'attempt: for retry in [false, true] {
+        if retry {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        let mut response = match open(received).await {
+            Err(TRANSIENT) if !retry => continue,
+            result => result?,
+        };
+        let total = size
+            .or_else(|| response.content_length())
+            .filter(|n| (1..=LIMIT).contains(n))
+            .ok_or(CORRUPT)?;
+        size = Some(total);
+        let ranges = response.headers().get_all(reqwest::header::CONTENT_RANGE);
+        if response.status() == StatusCode::PARTIAL_CONTENT {
+            let expected = format!("bytes {received}-{}/{total}", total - 1);
+            let mut values = ranges.iter();
+            if received == 0
+                || received >= total
+                || values.next().map(|v| v.as_bytes()) != Some(expected.as_bytes())
+                || values.next().is_some()
+            {
+                return Err(CORRUPT);
+            }
+        } else if response.status() != StatusCode::OK || ranges.iter().next().is_some() {
+            return Err(CORRUPT);
+        } else if received != 0 {
+            // Range was ignored. Never append a full response to the prefix.
+            file = create()?;
+            hash = Sha256::new();
+            received = 0;
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n != total - received)
+        {
             return Err(CORRUPT);
         }
-        hash.update(&chunk);
-        file.write_all(&chunk).await.map_err(|_| DISK)?;
-        JOB.lock().unwrap().progress.received = received;
+        {
+            let mut job = JOB.lock().unwrap();
+            job.progress.total = total;
+            job.progress.received = received;
+        }
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) if received == total => break 'attempt,
+                Ok(None) | Err(_) if !retry && received < total => continue 'attempt,
+                _ => return Err(FAILED),
+            };
+            received += chunk.len() as u64;
+            if received > total {
+                return Err(CORRUPT);
+            }
+            hash.update(&chunk);
+            file.write_all(&chunk).await.map_err(|_| DISK)?;
+            JOB.lock().unwrap().progress.received = received;
+        }
     }
     JOB.lock().unwrap().progress.phase = Phase::Verifying;
-    if received != size || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest) {
+    if Some(received) != size || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest) {
         return Err(CORRUPT);
     }
     file.flush().await.map_err(|_| DISK)?;
     let mut zip = file.into_inner().into_std().await;
     zip.rewind().map_err(|_| DISK)?;
-    tokio::task::spawn_blocking(move || package::unpack(&root, zip))
-        .await
-        .map_err(|_| DISK)?
-        .map_err(|_| CORRUPT)
+    Ok(zip)
 }
 
 async fn prepare(version: &str) -> Result<package::Stage, Error> {
@@ -181,17 +257,25 @@ async fn download_package(
     root: PathBuf,
 ) -> Result<package::Stage, Error> {
     let (asset, digest) = asset(release, version).ok_or(CORRUPT)?;
-    let url = format!("{REPO}/releases/download/v{version}/{}", asset.name)
+    let url: url::Url = format!("{REPO}/releases/download/v{version}/{}", asset.name)
         .parse()
         .map_err(|_| INVALID)?;
-    let response = get_asset(client, url, Duration::from_secs(300)).await?;
-    let size = asset
-        .size
-        .or_else(|| response.content_length())
-        .filter(|n| (1..=LIMIT).contains(n))
-        .ok_or(CORRUPT)?;
-    JOB.lock().unwrap().progress.total = size;
-    receive(response, size, digest, root).await
+    let timeout = Duration::from_secs(300);
+    let zip = tokio::time::timeout(
+        timeout,
+        receive(
+            |offset| get_asset(client, url.clone(), timeout, offset),
+            asset.size,
+            digest,
+            &root,
+        ),
+    )
+    .await
+    .map_err(|_| FAILED)??;
+    tokio::task::spawn_blocking(move || package::unpack(&root, zip))
+        .await
+        .map_err(|_| DISK)?
+        .map_err(|_| CORRUPT)
 }
 
 pub async fn status() -> Json<Progress> {
@@ -378,12 +462,19 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_wrong_digest_and_downgrade() {
-        let response = reqwest::Response::from(axum::http::Response::new("invalid"));
         let tmp = tempfile::tempdir().unwrap();
+        let mut opens = 0;
+        let open = |_| {
+            opens += 1;
+            std::future::ready(Ok(reqwest::Response::from(axum::http::Response::new(
+                "invalid",
+            ))))
+        };
         assert!(matches!(
-            receive(response, 7, &"0".repeat(64), tmp.path().to_owned()).await,
+            receive(open, Some(7), &"0".repeat(64), tmp.path()).await,
             Err(CORRUPT)
         ));
+        assert_eq!(opens, 1);
         assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
         assert!(download(Json(Target {
             version: "0.1.0".into()
@@ -398,6 +489,123 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn zip_retry_is_bounded_and_respects_server_backoff() {
+        for (status, backoff, expected) in [
+            (408, false, TRANSIENT),
+            (500, false, TRANSIENT),
+            (502, false, TRANSIENT),
+            (503, false, TRANSIENT),
+            (504, false, TRANSIENT),
+            (403, false, FAILED),
+            (404, false, FAILED),
+            (429, false, FAILED),
+            (503, true, FAILED),
+        ] {
+            let mut builder = axum::http::Response::builder().status(status);
+            if backoff {
+                builder = builder.header("retry-after", "120");
+            }
+            let response = reqwest::Response::from(builder.body("").unwrap());
+            assert_eq!(response_error(&response), expected);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"abc"));
+        for (cause, recover, attempts) in [
+            (TRANSIENT, true, 2),
+            (TRANSIENT, false, 2),
+            (FAILED, false, 1),
+            (CORRUPT, false, 1),
+            (DISK, false, 1),
+        ] {
+            let mut count = 0;
+            let open = |offset| {
+                assert_eq!(offset, 0);
+                count += 1;
+                std::future::ready(if recover && count == 2 {
+                    Ok(reqwest::Response::from(axum::http::Response::new("abc")))
+                } else {
+                    Err(cause)
+                })
+            };
+            let result = receive(open, Some(3), &digest, tmp.path()).await;
+            assert_eq!(count, attempts);
+            assert_eq!(result.is_ok(), recover);
+            drop(result);
+            assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_zip_resumes_only_at_the_verified_offset() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Serve a real truncated response. The first three bytes must be
+        // kept for a 206 and discarded if the server ignores Range.
+        for resume in [
+            "bytes 3-9/10",
+            "full",
+            "bytes 2-9/10",
+            "bytes 3-9/11",
+            "bad digest",
+            "short body",
+        ] {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/archive", socket.local_addr().unwrap());
+            let writer = tokio::spawn(async move {
+                let (mut stream, _) = socket.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                assert!(stream.read(&mut buf).await.unwrap() > 0);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc",
+                    )
+                    .await
+                    .unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let digest = format!("{:x}", Sha256::digest(b"abcdefghij"));
+            let mut offsets = vec![];
+            let mut first = Some(http.get(&endpoint).send().await.unwrap());
+            let open = |offset| {
+                offsets.push(offset);
+                std::future::ready(match offsets.len() {
+                    1 => Ok(first.take().unwrap()),
+                    2 if resume == "full" => Ok(reqwest::Response::from(
+                        axum::http::Response::new("abcdefghij"),
+                    )),
+                    2 => {
+                        let (range, body) = match resume {
+                            "bad digest" => ("bytes 3-9/10", "defghiX"),
+                            "short body" => ("bytes 3-9/10", "def"),
+                            _ => (resume, "defghij"),
+                        };
+                        Ok(reqwest::Response::from(
+                            axum::http::Response::builder()
+                                .status(206)
+                                .header("content-range", range)
+                                .body(body)
+                                .unwrap(),
+                        ))
+                    }
+                    _ => panic!("too many requests"),
+                })
+            };
+            let result = receive(open, None, &digest, tmp.path()).await;
+            writer.await.unwrap();
+            assert_eq!(offsets, [0, 3]);
+            if matches!(resume, "full" | "bytes 3-9/10") {
+                let mut bytes = vec![];
+                std::io::Read::read_to_end(&mut result.unwrap(), &mut bytes).unwrap();
+                assert_eq!(bytes, b"abcdefghij");
+            } else {
+                assert!(matches!(result, Err(CORRUPT)));
+            }
+            assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+        }
     }
 
     #[tokio::test]
@@ -434,6 +642,47 @@ mod tests {
         assert!(stage.dir.path().join("clash-meow.exe").is_file());
         assert!(!stage.dir.path().join("config.yaml").exists());
         println!("HTTP 429 fallback verified v{version}, no execution");
+    }
+
+    #[tokio::test]
+    #[ignore = "Requests the last 32 KiB of a public GitHub release without executing it"]
+    async fn live_github_range() {
+        let client = client().unwrap();
+        let release = latest(&client, &LATEST, API, None).await.unwrap();
+        let version = compare(CURRENT, &release).unwrap().latest;
+        let (asset, _) = asset(&release, &version).unwrap();
+        let url: url::Url = format!("{REPO}/releases/download/v{version}/{}", asset.name)
+            .parse()
+            .unwrap();
+        let timeout = Duration::from_secs(30);
+        let total = match asset.size {
+            Some(n) => n,
+            None => get_asset(&client, url.clone(), timeout, 0)
+                .await
+                .unwrap()
+                .content_length()
+                .unwrap(),
+        };
+        assert!((32769..=LIMIT).contains(&total));
+        let offset = total - 32768;
+        let mut r = get_asset(&client, url, timeout, offset).await.unwrap();
+        if r.status() == StatusCode::OK {
+            assert_eq!(r.content_length(), Some(total));
+            println!("Server returned a full ZIP for Range, restart required");
+            return;
+        }
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r.headers()["content-range"],
+            format!("bytes {offset}-{}/{total}", total - 1)
+        );
+        let mut received = 0;
+        while let Some(chunk) = r.chunk().await.unwrap() {
+            received += chunk.len();
+            assert!(received <= 32768);
+        }
+        assert_eq!(received, 32768);
+        println!("HTTP 206, 32 KiB suffix verified v{version}, no execution");
     }
 
     #[tokio::test]

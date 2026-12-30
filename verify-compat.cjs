@@ -173,7 +173,8 @@ async function free(datagram=false){
    }
    await activate(JSON.stringify(yaml.slice(0,3)));
   }
-  if(process.argv.includes('--lifecycle')){
+  const endurance=process.argv.find(v=>v==='--endurance'||v.startsWith('--endurance='));
+  if(process.argv.includes('--lifecycle')||process.argv.includes('--faults')||process.argv.includes('--soak')||endurance){
    const create=async nodes=>(await api('profiles','POST',{name:'Switch',content:JSON.stringify(nodes)})).id.id;
    const repeat=[await create(yaml.slice(0,3)),await create([...yaml.slice(0,3),{type:'http',server:local,port:1,name:'Extra'}])];
    const changed=[await create([{...yaml[1],name:'Same',fingerprint:pin},nativeNode]),await create([{...yaml[1],name:'Same',fingerprint:'01'.repeat(32)},nativeNode])];
@@ -235,12 +236,13 @@ async function free(datagram=false){
      if(i<5){const n=hits;await request();assert(hits>n);console.log('PASS automatic recovery',i+2)}
     }
     assert.equal(count(),0);
+    assert.match((await api('ui/connections')).compatWarning,/未能恢复/);
     await select('Native');const oldHits=nativeHits;await request();assert(nativeHits>oldHits);
     assert.deepEqual(core(),initialCore);await switchTo(repeat[0]);await select('YamlTU');
     const n=hits;await request();assert(hits>n);assert(!(await api('ui/runtime')).compatWarning);
+    assert(!(await api('ui/connections')).compatWarning);
     console.log('PASS bounded retries, visible failure, healthy native route and profile recovery');
    }
-   const endurance=process.argv.find(v=>v==='--endurance'||v.startsWith('--endurance='));
    if(!baseline&&(endurance||process.argv.includes('--soak'))){
     const samples=[];
     const rounds=endurance?Number(endurance.split('=')[1]??200):40;

@@ -100,9 +100,16 @@ function describe(name,hint){
  return {name:clean||label,code,label,badge};
 }
 let lastNeedle='',needleCode='';
-function matches(name,hint,needle){
+// The small name cache also serves captions. Keep search results for the
+// lifetime of the current member objects, even for groups over 4096 entries.
+const searchRegions=new WeakMap();
+function matches(name,hint,needle,entry){
  if(!needle||name.toLowerCase().includes(needle))return true;
- const code=identify(name,hint);
+ let code=searchRegions.get(entry);
+ if(code===undefined){
+  code=identify(name,hint);
+  if(entry)searchRegions.set(entry,code);
+ }
  if(!code)return false;
  if(needle!==lastNeedle){
   if(!places)buildPlaces();

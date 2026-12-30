@@ -5,6 +5,52 @@ use super::*;
 use crate::compat::Bridge;
 use crate::{app_routing::Routing, config::Config, proxy_chain::Chain};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use sha2::{Digest, Sha256};
+
+// Keep a fingerprint, not another copy of the subscription. A mode-only
+// update may reuse bytes only if they are the exact normalized document
+// previously published by the manager. Any external edit falls back to serde.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SavedYaml {
+    size: usize,
+    digest: [u8; 32],
+}
+
+impl SavedYaml {
+    pub(super) fn new(yaml: &str) -> Option<Self> {
+        (yaml.len() >= 64 * 1024).then(|| Self {
+            size: yaml.len(),
+            digest: Sha256::digest(yaml.as_bytes()).into(),
+        })
+    }
+
+    pub(super) fn with_mode(self, path: &std::path::Path, mode: &str) -> Option<String> {
+        use std::io::Read;
+        if !matches!(mode, "rule" | "direct" | "global") {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() != self.size as u64 {
+            return None;
+        }
+        let mut yaml = String::with_capacity(self.size + 8);
+        file.take(self.size as u64 + 1)
+            .read_to_string(&mut yaml)
+            .ok()?;
+        if Self::new(&yaml) != Some(self) {
+            return None;
+        }
+        const KEY: &str = "\nmode: ";
+        let start = yaml.find(KEY)? + KEY.len();
+        let end = start + yaml[start..].find('\n')?;
+        if !matches!(&yaml[start..end], "rule" | "direct" | "global") {
+            return None;
+        }
+        yaml.replace_range(start..end, mode);
+        Some(yaml)
+    }
+}
 
 pub(super) fn compatible(old: &Config, next: &Config) -> bool {
     old.port == next.port
@@ -95,8 +141,86 @@ pub(super) async fn apply_mode(state: &AppState, mode: &str, yaml: &str) -> Resu
     Ok(())
 }
 
+// Meow accepts up to 16 MiB of YAML. Its HTTP extractor has a separate
+// 2 MiB limit on the base64 JSON envelope, including encoding overhead.
+pub(super) const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
+const INLINE_LIMIT: usize = 2 * 1024 * 1024;
+
+pub(super) fn dns_conflict(error: &serde_json::Value) -> bool {
+    error["code"] == "dns_bind_conflict"
+        || error["message"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("dns.listen ") && s.contains(" bind failed:"))
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum Document {
+    Inline {
+        payload: String,
+    },
+    File {
+        path: String,
+        #[serde(skip)]
+        _hold: crate::app_routing::RuntimeFile,
+    },
+}
+
+pub(super) enum Destination {
+    Local(PathBuf),
+    Service,
+    InlineOnly,
+}
+
+impl Destination {
+    // A managed worker owns a different directory. Do not send it a path.
+    fn current(core: &MeowCore, config: &Config, path: &std::path::Path) -> Self {
+        if let Some(lease) = core.lease() {
+            return if lease.large_reload() {
+                Self::Service
+            } else {
+                Self::InlineOnly
+            };
+        }
+        if core.child().is_some() && config.core_path.is_none() && Self::local_home() {
+            Self::Local(path.to_owned())
+        } else {
+            Self::InlineOnly
+        }
+    }
+
+    // The bundled kernel uses ./meow in its working directory unless one of
+    // these overrides is present. Never stage a profile in an external home.
+    pub(super) fn local_home() -> bool {
+        std::env::var_os("XDG_CONFIG_HOME").is_none() && std::env::var_os("HOME").is_none()
+    }
+
+    fn inline(len: usize) -> bool {
+        base64::encoded_len(len, true).is_some_and(|n| n < INLINE_LIMIT - 64)
+    }
+
+    pub(super) fn prepare(&self, yaml: &str) -> Option<Document> {
+        if yaml.len() > MAX_DOCUMENT {
+            return None;
+        }
+        if Self::inline(yaml.len()) || matches!(self, Self::Service) {
+            return Some(Document::Inline {
+                payload: STANDARD.encode(yaml),
+            });
+        }
+        let Self::Local(config_path) = self else {
+            return None;
+        };
+        let hold = crate::app_routing::RuntimeFile::for_reload(config_path, yaml).ok()?;
+        Some(Document::File {
+            path: hold.path.file_name()?.to_str()?.to_owned(),
+            _hold: hold,
+        })
+    }
+}
+
 pub(super) struct Prepared {
-    payload: String,
+    document: Document,
     tun: bool,
     bridge: Option<Bridge>,
 }
@@ -121,7 +245,17 @@ impl Prepared {
             && !routing.needs_rules(&config.mode)
             && !crate::compat::needed(config)
         {
-            return Ok(Self::from_yaml(yaml, false, None));
+            if Destination::inline(yaml.len()) {
+                return Ok(Self::from_yaml(&Destination::InlineOnly, yaml, false, None));
+            }
+            let destination =
+                Destination::current(&*state.meow.lock().await, config, &state.config_path);
+            let yaml = yaml.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                Self::from_yaml(&destination, &yaml, false, None)
+            })
+            .await
+            .map_err(internal_error);
         }
         Self::encode(state, config.clone(), chain, routing, live).await
     }
@@ -157,21 +291,30 @@ impl Prepared {
     ) -> Result<Option<Self>, ApiError> {
         let tun = live.enable;
         let selection = chain.clone();
-        let previous = state.meow.lock().await.bridge();
+        let (previous, destination) = {
+            let core = state.meow.lock().await;
+            (
+                core.bridge(),
+                Destination::current(&core, &config, &state.config_path),
+            )
+        };
         tokio::task::spawn_blocking(move || {
             runtime_yaml(config, &selection, &routing, live, previous.as_ref())
-                .map(|(yaml, bridge)| Self::from_yaml(&yaml, tun, bridge))
+                .map(|(yaml, bridge)| Self::from_yaml(&destination, &yaml, tun, bridge))
         })
         .await
         .map_err(internal_error)?
         .map_err(internal_error)
     }
 
-    fn from_yaml(yaml: &str, tun: bool, bridge: Option<Bridge>) -> Option<Self> {
-        // Leave room for the JSON envelope under the controller's body limit.
-        let bytes = base64::encoded_len(yaml.len(), true)?;
-        (bytes + 64 < 2 * 1024 * 1024).then(|| Self {
-            payload: STANDARD.encode(yaml),
+    fn from_yaml(
+        destination: &Destination,
+        yaml: &str,
+        tun: bool,
+        bridge: Option<Bridge>,
+    ) -> Option<Self> {
+        Some(Self {
+            document: destination.prepare(yaml)?,
             tun,
             bridge,
         })
@@ -186,7 +329,7 @@ impl Prepared {
         let request = controller_request(state, reqwest::Method::PUT, "/configs")
             .await?
             .timeout(Duration::from_secs(45))
-            .json(&serde_json::json!({"payload": self.payload}));
+            .json(&self.document);
         state.meow.lock().await.cancel_probes();
         let mut rejected = false;
         let result = async {
@@ -202,12 +345,7 @@ impl Prepared {
                         .json::<serde_json::Value>()
                         .await
                         .ok()
-                        .and_then(|v| {
-                            v["message"].as_str().map(|s| {
-                                s.starts_with("dns.listen ") && s.contains(" bind failed:")
-                            })
-                        })
-                        .unwrap_or(false);
+                        .is_some_and(|v| dns_conflict(&v));
                     if dns_busy {
                         rejected = true;
                         return Err((status, "DNS 监听端口被占用，已保留原配置".into()));
@@ -261,6 +399,81 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mode_only_reuses_exact_normalized_documents_and_preserves_nested_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let mut c = Config {
+            rules: Some(vec!["DOMAIN,example.invalid,DIRECT".into(); 4000]),
+            authentication: Some(vec!["user:pass\nmode: direct\n".into()]),
+            ..Default::default()
+        };
+        assert!(SavedYaml::new("mode: rule\n").is_none());
+        for mode in ["global", "direct", "rule"] {
+            let yaml = serde_yaml::to_string(&c).unwrap();
+            let stamp = SavedYaml::new(&yaml).unwrap();
+            std::fs::write(&path, &yaml).unwrap();
+            c.mode = mode.into();
+            assert_eq!(
+                stamp.with_mode(&path, mode).unwrap(),
+                serde_yaml::to_string(&c).unwrap()
+            );
+            assert!(stamp.with_mode(&path, "rule\nport: 1").is_none());
+            std::fs::write(&path, yaml.replacen("example", "changed", 1)).unwrap();
+            assert!(stamp.with_mode(&path, mode).is_none());
+            std::fs::write(&path, "mode: rule\n").unwrap();
+            assert!(stamp.with_mode(&path, mode).is_none());
+        }
+    }
+
+    #[test]
+    fn oversized_reload_is_scoped_to_the_owned_kernel_and_removed_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "original").unwrap();
+        let local = Destination::Local(path.clone());
+        let small = local.prepare("mode: rule").unwrap();
+        assert_eq!(
+            serde_json::to_value(small).unwrap(),
+            serde_json::json!({"payload": STANDARD.encode("mode: rule")})
+        );
+        assert!(!dir.path().join("meow").exists());
+        let large = "a".repeat(2 * 1024 * 1024);
+        assert!(Destination::InlineOnly.prepare(&large).is_none());
+        let service = Destination::Service.prepare(&large).unwrap();
+        assert!(matches!(service, Document::Inline { .. }));
+        let staged = local.prepare(&large).unwrap();
+        let wire = serde_json::to_value(&staged).unwrap();
+        assert!(wire.get("payload").is_none());
+        let name = wire["path"].as_str().unwrap();
+        assert!(name.starts_with(".meow-reload-") && !name.contains(['/', '\\']));
+        let file = dir.path().join("meow").join(name);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), large);
+        let another = local.prepare(&large).unwrap();
+        assert_ne!(serde_json::to_value(&another).unwrap(), wire);
+        drop(staged);
+        assert!(!file.exists());
+        drop(another);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("meow")).unwrap().count(),
+            0
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+        assert!(local.prepare(&"a".repeat(MAX_DOCUMENT + 1)).is_none());
+    }
+
+    #[test]
+    fn unavailable_staging_directory_uses_the_existing_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("meow"), "unrelated").unwrap();
+        let local = Destination::Local(dir.path().join("config.yaml"));
+        assert!(local.prepare(&"a".repeat(2 * 1024 * 1024)).is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("meow")).unwrap(),
+            "unrelated"
+        );
+    }
+
     #[tokio::test]
     async fn tun_status_retries_when_old_controller_replies_after_switch() {
         use std::sync::atomic::{AtomicUsize, Ordering};

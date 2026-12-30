@@ -7,6 +7,9 @@ use std::path::PathBuf;
 pub struct Args {
     #[cfg(windows)]
     #[arg(long, hide = true)]
+    pub check_tun_bundle: Option<String>,
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
     pub quit_for_install: Option<PathBuf>,
     #[cfg(windows)]
     #[arg(long, hide = true)]

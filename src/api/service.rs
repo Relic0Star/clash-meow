@@ -179,6 +179,8 @@ pub(super) struct Start {
 struct Gateway {
     port: u16,
     key: String,
+    #[serde(default)]
+    large_reload: bool,
 }
 pub(crate) struct Lease {
     pipe: NamedPipeClient,
@@ -186,6 +188,10 @@ pub(crate) struct Lease {
     pid: u32,
 }
 impl Lease {
+    pub(crate) fn large_reload(&self) -> bool {
+        self.gateway.large_reload
+    }
+
     pub(crate) fn alive(&self) -> bool {
         let mut buf = [0u8; 1];
         matches!(self.pipe.try_read(&mut buf),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)

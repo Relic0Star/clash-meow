@@ -4,6 +4,18 @@ $dist = Join-Path $PSScriptRoot 'clash-meow-windows-x64'
 $release = Join-Path $PSScriptRoot 'release-windows'
 $binary = 'target\x86_64-pc-windows-msvc\release\clash-meow.exe'
 $driver = 'meow-rs-core\official-release\meow-v0.32.0-x86_64-pc-windows-msvc'
+# A newly linked kernel can have a different digest even at the same version.
+# Check the service pins before touching an existing release or portable tree.
+$version = ((Get-Content -LiteralPath .\Cargo.toml | Select-String '^version = "([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
+if (!$version -or (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion -ne $version) {
+  throw 'The manager version does not match Cargo.toml. Rebuild the release before packaging.'
+}
+$kernelHash = (Get-FileHash -LiteralPath "$release\meow.exe" -Algorithm SHA256).Hash
+$driverHash = (Get-FileHash -LiteralPath "$driver\wintun.dll" -Algorithm SHA256).Hash
+$check = Start-Process -FilePath (Resolve-Path -LiteralPath $binary).Path -WindowStyle Hidden -Wait -PassThru -ArgumentList @('--check-tun-bundle', "${kernelHash}:$driverHash")
+if ($check.ExitCode -ne 0) {
+  throw 'TUN service pin mismatch. Verify meow.exe and wintun.dll against src/api/service/windows.rs and rebuild the manager.'
+}
 $notices = Join-Path $PSScriptRoot 'target\compat\LICENSE.meow.txt'
 $notice = @'
 Mihomo v1.19.35, Copyright MetaCubeX and contributors
@@ -52,8 +64,6 @@ try {
 } finally { $zip.Dispose() }
 Copy-Item -LiteralPath $temp -Destination "$dist.zip" -Force
 Remove-Item -LiteralPath $temp
-$version = ((Get-Content -LiteralPath .\Cargo.toml | Select-String '^version = "([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
-if (!$version) { throw 'Missing release version' }
 $artifact = Join-Path $PSScriptRoot "Clash-Meow-$version-windows-x64.zip"
 Copy-Item -LiteralPath "$dist.zip" -Destination $artifact -Force
 Write-Output "Packaged $artifact"

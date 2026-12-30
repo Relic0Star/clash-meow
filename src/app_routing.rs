@@ -383,6 +383,35 @@ impl RuntimeFile {
 
     pub fn create(config_path: &Path, yaml: &str) -> Result<Self> {
         let path = config_path.with_file_name(format!(".meow-runtime-{}.yaml", std::process::id()));
+        Self::write_new(path, yaml)
+    }
+
+    // Keep the startup overlay intact for rollback. The controller resolves
+    // this random basename within its own home, never a client-provided path.
+    pub(crate) fn for_reload(config_path: &Path, yaml: &str) -> Result<Self> {
+        let home = config_path.with_file_name("meow");
+        match fs::create_dir(&home) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        let meta = fs::symlink_metadata(&home)?;
+        if !meta.is_dir() || meta.is_symlink() {
+            bail!("内核配置目录不可用");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                bail!("内核配置目录不可用");
+            }
+        }
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("无法生成临时文件名"))?;
+        let name = format!(".meow-reload-{:032x}.yaml", u128::from_le_bytes(nonce));
+        Self::write_new(home.join(name), yaml)
+    }
+
+    fn write_new(path: PathBuf, yaml: &str) -> Result<Self> {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(windows)]
@@ -397,13 +426,13 @@ impl RuntimeFile {
             options.mode(0o600);
         }
         let mut file = options.open(&path).context("无法创建内核运行配置")?;
+        #[cfg(not(windows))]
+        let guard = Self { path };
         file.write_all(yaml.as_bytes())?;
         file.flush()?;
-        Ok(Self {
-            path,
-            #[cfg(windows)]
-            _file: file,
-        })
+        #[cfg(windows)]
+        let guard = Self { path, _file: file };
+        Ok(guard)
     }
 }
 #[cfg(not(windows))]

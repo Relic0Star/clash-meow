@@ -160,24 +160,34 @@ function paintUpdates(){
   time?tr('已是最新版本')+' · '+time:tr('启动时自动检查正式版');
  status.className=updates.error?'checkError':available?'newVersion':'';
 }
-function acceptTransfer(job){
- clearTimeout(updates.poll);
+// A reopened WebView can receive the startup status, a manual version check
+// and a new download out of order. Only the current transfer owns the poll.
+let transferRevision=0;
+function acceptTransfer(job,poll=true){
  if(!job||!job.version||job.phase==='idle')return;
+ transferRevision++;
+ clearTimeout(updates.poll);
  updates.phase=job.phase;updates.latest=job.version;updates.downloadable=true;
  updates.error=job.error||'';
  updates.progress=job.total?Math.min(100,Math.floor(100*job.received/job.total)):0;
- if(job.phase==='downloading'||job.phase==='verifying')updates.poll=setTimeout(readTransfer,450);
+ if(poll&&(job.phase==='downloading'||job.phase==='verifying'))updates.poll=setTimeout(readTransfer,450);
  if(job.phase==='ready'||job.phase==='failed')updates.snoozed=false;
  paintUpdates();
 }
 async function readTransfer(){
- try{acceptTransfer(await get('/api/updates/status'))}
- catch{if(['downloading','verifying'].includes(updates.phase))updates.poll=setTimeout(readTransfer,1300)}
+ const revision=transferRevision;
+ try{
+  const job=await get('/api/updates/status');
+  if(revision===transferRevision)acceptTransfer(job);
+ }catch{
+  if(revision===transferRevision&&['downloading','verifying'].includes(updates.phase))updates.poll=setTimeout(readTransfer,1300);
+ }
 }
 async function downloadUpdate(){
  if(updating()||updates.checking)return;
  const version=updates.latest;
- acceptTransfer({phase:'downloading',version});
+ // Wait for the manager to acknowledge the new job before polling it.
+ acceptTransfer({phase:'downloading',version},false);
  try{acceptTransfer(await send('/api/updates/download','POST',{version}))}
  catch(e){
   acceptTransfer({phase:'failed',version,error:known(e.message)?e.message:'下载失败，请检查网络后重试'});
@@ -196,10 +206,12 @@ function restartUpdate(){
 
 async function checkVersion(manual=false){
  if(updates.checking||updating())return;
+ const revision=transferRevision;
  clearTimeout(updates.timer);
  updates.checking=true;updates.error='';paintUpdates();
  try{
   const result=await send('/api/updates/check','POST',null);
+  if(revision!==transferRevision)return;
   if(result?.current!==currentVersion||typeof result.available!=='boolean'||!result.latest)throw Error();
   updates.latest=result.available?result.latest:'';
   updates.downloadable=result.available&&result.downloadable===true;updates.phase='idle';
@@ -207,6 +219,7 @@ async function checkVersion(manual=false){
   updates.checked=Date.now();
   if(manual&&!updates.latest&&page!=='settings')notice(tr('已是最新版本'),'updates');
  }catch(e){
+  if(revision!==transferRevision)return;
   updates.error=known(e.message)?e.message:'检查更新失败，请检查网络后重试';
   if(manual&&page!=='settings')notice(tr(updates.error),'updates');
  }finally{
@@ -230,6 +243,13 @@ function status(){
  if(runtime.restoreError){$('warning').textContent=tr('网络保护未恢复，请前往安全页检查')+' · '+clean(tr(runtime.restoreError));return}
  if(runtime.coreHealthy&&runtime.compatWarning){$('warning').textContent=tr(runtime.compatWarning);return}
  $('warning').textContent=runtime.protected?tr('内核未就绪 · 系统阻断仍开启'):clean(tr(runtime.coreFailure?.detail)||tr('内核未启动，请检查端口或在设置中重新启动。'));
+}
+function syncWarning(compatWarning){
+ // A healthy primary core can still have an unavailable companion. Also
+ // restore the persistent warning after a transient polling error.
+ if(runtime.compatWarning===compatWarning&&$('warning').hidden)return;
+ runtime.compatWarning=compatWarning;
+ status();
 }
 async function readNodes(){
  model=await invoke('get_proxy_view');
@@ -310,8 +330,9 @@ const hint=n=>Object.hasOwn(info.regions||{},n)?info.regions[n]:null;
 function locationOf(n,eligible=true){
  return eligible&&canLocate(n)?window.MeowRegions.describe(n,hint(n)):{name:n,label:'',badge:''};
 }
-function nodeMatches(n,needle,eligible=true){
- return eligible&&canLocate(n)?window.MeowRegions.matches(n,hint(n),needle):n.toLowerCase().includes(needle);
+function nodeMatches(entry,needle,eligible=true){
+ const n=entry.name;
+ return eligible&&canLocate(n)?window.MeowRegions.matches(n,hint(n),needle,entry):n.toLowerCase().includes(needle);
 }
 function nodeCaption(n,eligible=true){
  const place=locationOf(n,eligible);
@@ -326,7 +347,7 @@ function members(){
  const g=group(),list=g?.members||[];
  if(page!=='home'){
   const needle=query.trim().toLowerCase();
-  return needle?list.filter(m=>nodeMatches(m.name,needle,m.kind==='node')):list;
+  return needle?list.filter(m=>nodeMatches(m,needle,m.kind==='node')):list;
  }
  // Find the selected member without sorting the entire subscription.
  const quick=[];
@@ -374,10 +395,7 @@ function paintSelection(g){
  // An automatic group can move to a member beyond the visible page.
  if(!found)renderList();
 }
-function nodes(){
- const g=group(),list=members();
- if(!g||!model.hasNodes)return `<div class="card empty">${tr('暂无可用节点，请先导入并启用订阅或本地配置。')}<br>`+btn('profiles',tr('管理订阅'),'','flat')+'</div>';
- if(!list.length)return empty(tr('没有匹配的节点'));
+function nodeWindow(list,g){
  // Keep the active node visible even when it falls outside the first page.
  // Search and batch tests use members() and always cover the complete result.
  const visible=list.slice(0,limit);
@@ -385,12 +403,34 @@ function nodes(){
   const current=list.find(m=>m.name===g.now);
   if(current){visible.pop();visible.unshift(current)}
  }
- return '<div class="grid">'+visible.map(m=>{
+ return visible;
+}
+function nodeCards(visible,g){
+ return visible.map(m=>{
   const n=m.name,r=model.records[n],selected=g.now===n,ms=delays.has(n)?delays.get(n):r?.history?.at(-1)?.delay;
   const place=locationOf(n,m.kind==='node');
   const label=ms==null?icon('speed')+tr('测速'):delayLabel(ms);
   return `<div class="node ${selected?'selected':''}"><button class="pick" data-action="pick" data-value="${esc(n)}" title="${esc(n)}">${flagTile(place)}<div><strong>${esc(place.name)}</strong><small class="ellipsis"><span class="picked">${tr('✓ 已选 · ')}</span>${place.label?esc(place.label)+' · ':''}${esc(r?.type||tr('策略组'))}</small></div></button>${canLocate(n)&&m.kind!=='unresolved'?btn('delay',label,n,delayClass(ms)):''}</div>`;
- }).join('')+'</div>'+(list.length>limit?btn('more',tr('加载更多 · 共 {0} 条',list.length),'','flat'):'');
+ }).join('');
+}
+function nodes(){
+ const g=group(),list=members();
+ if(!g||!model.hasNodes)return `<div class="card empty">${tr('暂无可用节点，请先导入并启用订阅或本地配置。')}<br>`+btn('profiles',tr('管理订阅'),'','flat')+'</div>';
+ if(!list.length)return empty(tr('没有匹配的节点'));
+ return '<div class="grid">'+nodeCards(nodeWindow(list,g),g)+'</div>'+(list.length>limit?btn('more',tr('加载更多 · 共 {0} 条',list.length),'','flat'):'');
+}
+function appendNodes(){
+ const grid=$('list').querySelector('.grid'),g=group(),list=members();
+ if(!grid||!g||!list.length)return renderList();
+ const visible=nodeWindow(list,g);
+ // Only the pinned selection can move when extending an unchanged result.
+ // Drop that extra card once its natural position is on the visible page.
+ const first=()=>grid.firstElementChild?.querySelector('.pick').dataset.value;
+ if(first()!==visible[0].name)grid.firstElementChild.remove();
+ if(first()!==visible[0].name)return renderList();
+ grid.insertAdjacentHTML('beforeend',nodeCards(visible.slice(grid.childElementCount),g));
+ if(list.length<=limit)$('list').querySelector('[data-action=more]')?.remove();
+ listMarkup='';indexDelayButtons();
 }
 
 const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
@@ -543,7 +583,7 @@ function chainView(){
 let chainLimit=100;
 function paintChainChoices(){
  const used=new Set(draftHops),needle=chainQuery.trim().toLowerCase();
- const available=chain.candidates.filter(p=>!used.has(p.name)&&!infoNode(p.name)&&(!needle||nodeMatches(p.name,needle)||p.kind.includes(needle)));
+ const available=chain.candidates.filter(p=>!used.has(p.name)&&!infoNode(p.name)&&(!needle||nodeMatches(p,needle)||p.kind.includes(needle)));
  $('chainCount').textContent=available.length;
  $('chainChoices').innerHTML=available.slice(0,chainLimit).map(p=>{
   const place=locationOf(p.name);
@@ -599,21 +639,61 @@ function home(){
  <div class="tunActions"><button type="button" id="tunGear" data-action="tunService" aria-haspopup="dialog" aria-label="${tr('TUN 服务')}" title="${tr('TUN 服务')}">${icon('settings')}</button><button id="tunSwitch" class="switch" role="switch" aria-label="${tr('TUN 模式')}" aria-checked="${!!tun.enable}" data-action="tun"></button></div></div>${acceleratorCard()}</div>
  ${info.chain?chainSummary():`<div class="row section"><div class="tools"><h2>${tr('快捷节点')}</h2><span class="pill ellipsis">${esc(group()?.name||tr('暂无策略组'))}</span></div><div class="tools">${btn('batch',icon('speed')+tr('测速'))}${btn('nodes',tr('全部节点')+icon('more'),'','flat')}</div></div><div id="list">${nodes()}</div>`}`;
 }
-// Only format visible rows. A search still counts matches past the current page.
-function visibleRows(source,format){
+// Rule snapshots are immutable. Keep only one filtered index per snapshot,
+// and let it go with the snapshot on refresh or when leaving this page.
+const ruleIndexes=new WeakMap();
+const ruleFields=(r,i)=>[i+1,r.type,r.payload||'—',r.proxy];
+function matchingRules(needle){
+ if(!needle)return null;
+ let index=ruleIndexes.get(rules);
+ if(!index){
+  index={keys:rules.map((r,i)=>ruleFields(r,i).join(' ').toLowerCase()),query:'',matches:null};
+  ruleIndexes.set(rules,index);
+ }
+ if(index.query===needle)return index.matches;
+ const previous=needle.includes(index.query)?index.matches:null,matches=[];
+ const n=previous?previous.length:rules.length;
+ for(let i=0;i<n;i++){
+  const id=previous?previous[i]:i;
+  if(index.keys[id].includes(needle))matches.push(id);
+ }
+ index.query=needle;index.matches=matches;return matches;
+}
+const ruleRow=row=>'<div class="rule">'+row.map(v=>'<span>'+esc(v)+'</span>').join('')+'</div>';
+const connectionFields=c=>[c.metadata?.host||c.metadata?.destinationIP||tr('未知地址'),c.metadata?.destinationPort,c.metadata?.network,c.chains?.join(' → '),c.rule,c.metadata?.process||c.process||''];
+function tableRows(start=0){
  const rows=[],needle=query.trim().toLowerCase();
- if(!needle){
-  for(let i=0;i<Math.min(limit,source.length);i++)rows.push(format(source[i],i));
-  return {rows,count:source.length};
- }
- let count=0;
- for(let i=0;i<source.length;i++){
-  const row=format(source[i],i);
-  if(row.join(' ').toLowerCase().includes(needle)){
-   count++;if(rows.length<limit)rows.push(row);
+ if(page==='rules'){
+  const matches=matchingRules(needle),count=matches?matches.length:rules.length;
+  for(let i=start;i<Math.min(limit,count);i++){
+   const id=matches?matches[i]:i;
+   rows.push(ruleRow(ruleFields(rules[id],id)));
   }
+  return {html:rows.join(''),count};
  }
- return {rows,count};
+ // Connection snapshots can change on every poll. Format only visible
+ // connections unless a filter needs to count matches beyond this page.
+ let count=needle?0:connections.length;
+ const end=needle?connections.length:Math.min(limit,count);
+ for(let i=needle?0:start;i<end;i++){
+  const row=connectionFields(connections[i]);
+  if(needle){
+   if(!row.join(' ').toLowerCase().includes(needle))continue;
+   count++;
+   if(count<=start||count>limit)continue;
+  }
+  const [host,port,net,chain,rule,process]=row;
+  rows.push(`<div class="line"><div><p>${esc(host)}:${esc(port)}</p><small>${process?esc(process)+' · ':''}${esc(net)} · ${esc(rule)}</small></div><div class="ellipsis">${esc(chain)}</div></div>`);
+ }
+ return {html:rows.join(''),count};
+}
+function appendTable(){
+ const list=$('list'),table=list?.querySelector('.table'),start=limit-200;
+ if(!table||table.childElementCount!==start+(page==='rules'?1:0))return renderList();
+ const {html,count}=tableRows(start);
+ table.insertAdjacentHTML('beforeend',html);
+ if(count<=limit)list.querySelector('[data-action=more]')?.remove();
+ listMarkup='';
 }
 let custom={rules:[],targets:[]};
 const ruleTypes={
@@ -677,13 +757,12 @@ function ruleAction(a,i){
 function listing(){
  if(page==='nodes'||page==='home')return nodes();
  if(page==='logs')return '<div class="card log">'+esc((query.trim()?logs.filter(searching):logs).slice(-400).reverse().join('\n')||tr('暂无日志'))+'</div>';
- if(page==='rules'){
-  const {rows,count}=visibleRows(rules,(r,i)=>[i+1,r.type,r.payload||'—',r.proxy]);
-  return '<div class="table">'+[[tr('序号'),tr('类型'),tr('匹配内容'),tr('目标')],...rows].map(r=>'<div class="rule">'+r.map(v=>'<span>'+esc(v)+'</span>').join('')+'</div>').join('')+'</div>'+(count>limit?btn('more',tr("加载更多 · 共 {0} 条",count),'','flat'):'');
- }
- if(page==='connections'){
-  const {rows:items,count}=visibleRows(connections,c=>[c.metadata?.host||c.metadata?.destinationIP||tr('未知地址'),c.metadata?.destinationPort,c.metadata?.network,c.chains?.join(' → '),c.rule,c.metadata?.process||c.process||'']);
-  return items.length?'<div class="table">'+items.map(([host,port,net,chain,rule,process])=>`<div class="line"><div><p>${esc(host)}:${esc(port)}</p><small>${process?esc(process)+' · ':''}${esc(net)} · ${esc(rule)}</small></div><div class="ellipsis">${esc(chain)}</div></div>`).join('')+'</div>'+(count>limit?btn('more',tr('加载更多'),'','flat'):''):empty(tr('暂无匹配的连接'));
+ if(page==='rules'||page==='connections'){
+  const {html,count}=tableRows();
+  if(page==='connections'&&!count)return empty(tr('暂无匹配的连接'));
+  const header=page==='rules'?ruleRow([tr('序号'),tr('类型'),tr('匹配内容'),tr('目标')]):'';
+  const more=page==='rules'?tr('加载更多 · 共 {0} 条',count):tr('加载更多');
+  return '<div class="table">'+header+html+'</div>'+(count>limit?btn('more',more,'','flat'):'');
  }
 }
 let limit=200;
@@ -1374,6 +1453,18 @@ async function profileAction(a,id){
  importNotice(({delete:tr('配置已删除'),activate:tr('配置已启用'),update:tr('配置已更新')})[a],skipped);
 }
 async function action(a,v){
+ // Handle the sidebar shortcut before the page-specific editor dispatchers.
+ if(a==='nightMode'||a==='nightShortcut'){
+  const night=document.documentElement.classList.toggle('night');
+  paintNight();
+  try{await send('/api/night-mode','PUT',night)}
+  catch{
+   document.documentElement.classList.toggle('night',!night);
+   paintNight();
+   notice(tr('无法保存夜间模式设置'));
+  }
+  return;
+ }
  if(a==='gameSetup'){if(runtime.protected)return action('security');await action('apps');return routingAction('appMode','games')}
  if(page==='chain'&&!runtime.protected&&Object.hasOwn(names,a)){
   if(a===page)return;
@@ -1442,19 +1533,7 @@ async function action(a,v){
   if(group()===g)paintSelection(g);else render();
   enter(document.querySelector('.node.selected'),[{transform:'scale(.975)'},{transform:'scale(1)'}],200);if(a==='pick'&&group()?.now!==v)notice(tr('内核当前选择为 ')+group()?.now);return;
  }
- if(a==='more'){limit+=200;return renderList()}
  if(a==='restart'){cancelProbes();await invoke('restart_core');resetTests();return refresh()}
- if(a==='nightMode'||a==='nightShortcut'){
-  const night=document.documentElement.classList.toggle('night');
-  paintNight();
-  try{await send('/api/night-mode','PUT',night)}
-  catch{
-   document.documentElement.classList.toggle('night',!night);
-   paintNight();
-   notice(tr('无法保存夜间模式设置'));
-  }
-  return;
- }
  if(a==='autostart'){
   cfg.autostart=await send('/api/autostart','PUT',!cfg.autostart);
   document.querySelector('[data-action=autostart]')?.setAttribute('aria-checked',String(cfg.autostart));
@@ -1496,6 +1575,9 @@ document.addEventListener('click',e=>{
  if(tunBusy()&&/^rule[A-Z]/.test(a))return notice(tr('TUN 正在切换，请稍后再更改内核配置'));
  if(runtime.protected&&['tun','forgetTun','mode','restart','saveApps','applyChain','stopChain','activate','ports','option','pick','auto','batch','delay','release'].includes(a))return notice(tr('请先在「安全」中关闭本次网络保护'));
  if(a==='language')return chooseLanguage();
+ // Paging is local and synchronous. A global pending state would restyle
+ // every button on the page, including the cards that were just retained.
+ if(a==='more'){limit+=200;return page==='nodes'?appendNodes():appendTable()}
  if(a==='checkVersion')return void checkVersion(true);
  if(['repository','release','manualRelease'].includes(a))return void openRelease(a);
  if(a==='snooze'){updates.snoozed=true;return paintUpdates()}
@@ -1544,7 +1626,7 @@ async function poll(){
    const suffix=connectionRevision?'?revision='+encodeURIComponent(connectionRevision):'';
    const data=await get('/api/ui/connections'+suffix);
    if(stale())return;
-   $('warning').hidden=true;
+   syncWarning(data.compatWarning);
    traffic(data);
    if(data.connections)renderList();
    return;
@@ -1552,7 +1634,7 @@ async function poll(){
   const state=await invoke('get_runtime_state',{...runtimeOptions(),sample:true});
   if(stale())return;
   if(state.core!==runtime.core||state.coreHealthy!==runtime.coreHealthy||state.protected!==runtime.protected||state.restoreError!==runtime.restoreError||state.disconnected!==runtime.disconnected)return void run(refresh);
-  if(state.coreHealthy&&!state.restoreError&&!state.disconnected)$('warning').hidden=true;
+  syncWarning(state.compatWarning);
   if(page==='home'){
    if(!runtime.protected&&!tunRequest&&!tunBusy()&&tun.accelerator&&['active','mode','error'].some(k=>state.accelerator[k]!==tun.accelerator[k]))return void run(refresh);
    if(state.proxy&&['managed','enabled','pac','server'].some(k=>state.proxy[k]!==sys[k])){

@@ -194,6 +194,10 @@ aside{min-height:0;overflow-y:auto}
 .flag .countryFlag{width:32px;height:24px;margin:0;border-radius:4px}
 .flag:has(.countryFlag),.selected .flag:has(.countryFlag){background:transparent;border-radius:0}
 .pick>div{overflow:hidden}
+/* Paint the first screen immediately. Let Edge skip offscreen contents on
+   long lists, retaining the measured height as cards move out of view. */
+#list .node:nth-child(n+25):not(.selected){content-visibility:auto;contain-intrinsic-block-size:auto 42px}
+#list .rule:nth-child(n+25){content-visibility:auto;contain-intrinsic-block-size:auto 18px}
 .pick small.ellipsis{display:block}
 .node:not(.selected) .picked{display:none}
 .chainSummary .countryFlag,.chainLive .countryFlag,.filter .countryFlag{margin-right:4px}

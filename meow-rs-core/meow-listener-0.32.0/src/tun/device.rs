@@ -31,7 +31,23 @@ const PACKET_BUF: usize = 65535;
 #[cfg(windows)]
 #[derive(Clone)]
 pub(super) struct FastWriter {
-    device: Arc<parking_lot::RwLock<Option<Arc<TunDevice>>>>,
+    inner: Arc<WriterState>,
+    // Each flow has its own clone. Only the last device write is shared.
+    request_us: u64,
+}
+
+#[cfg(windows)]
+struct WriterState {
+    device: parking_lot::RwLock<Option<Arc<TunDevice>>>,
+    epoch: std::time::Instant,
+    last_reply: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(windows)]
+impl WriterState {
+    fn now_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64
+    }
 }
 
 #[cfg(windows)]
@@ -40,7 +56,7 @@ pub(super) struct WriteLease(pub(super) FastWriter);
 #[cfg(windows)]
 impl Drop for WriteLease {
     fn drop(&mut self) {
-        self.0.device.write().take();
+        self.0.inner.device.write().take();
     }
 }
 
@@ -55,11 +71,20 @@ fn next_ip_id() -> u16 {
 impl FastWriter {
     pub(super) fn new(device: &Arc<TunDevice>) -> Self {
         Self {
-            device: Arc::new(parking_lot::RwLock::new(Some(device.clone()))),
+            inner: Arc::new(WriterState {
+                device: parking_lot::RwLock::new(Some(device.clone())),
+                epoch: std::time::Instant::now(),
+                last_reply: std::sync::atomic::AtomicU64::new(0),
+            }),
+            request_us: 0,
         }
     }
 
-    pub(super) fn send(
+    pub(super) fn requested(&mut self) {
+        self.request_us = self.inner.now_us();
+    }
+
+    pub(super) async fn send(
         &self,
         data: &[u8],
         src: std::net::SocketAddr,
@@ -68,15 +93,65 @@ impl FastWriter {
         thread_local! {
             static FRAME: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        FRAME.with_borrow_mut(|frame| {
-            if !direct_udp::build(frame, false, data, src, dst, &mut next_ip_id()) {
-                return false;
+        // Wintun 0.14.1 can miss the receive notification at the end of
+        // its 100 us poll window (upstream ec0a6b98). A request/reply flow
+        // can then stall until an unrelated packet arrives. Only yield in
+        // that narrow transition, outside the device lock and frame borrow.
+        use std::sync::atomic::Ordering::Relaxed;
+        let state = &self.inner;
+        let previous = state.last_reply.load(Relaxed);
+        let in_transition = |now| {
+            reply_transition(previous, self.request_us, now)
+                && state.last_reply.load(Relaxed) == previous
+        };
+        let id = next_ip_id();
+        loop {
+            while in_transition(state.now_us()) {
+                tokio::task::yield_now().await;
             }
-            let guard = self.device.read();
-            guard
-                .as_ref()
-                .is_some_and(|d| d.device.try_send(frame).is_ok())
-        })
+            let result = FRAME.with_borrow_mut(|frame| {
+                let mut ip_id = id;
+                if !direct_udp::build(frame, false, data, src, dst, &mut ip_id) {
+                    return Some(false);
+                }
+                let guard = state.device.read();
+                let Some(device) = guard.as_ref() else {
+                    return Some(false);
+                };
+                // A preemption or a large checksum can move the write into
+                // the transition. Retry only before handing off the frame.
+                let submitted = state.now_us();
+                if in_transition(submitted) {
+                    return None;
+                }
+                let sent = device.device.try_send(frame).is_ok();
+                if sent {
+                    // A delayed return must not advance another flow's clock.
+                    state.last_reply.fetch_max(submitted, Relaxed);
+                }
+                Some(sent)
+            });
+            if let Some(sent) = result {
+                return sent;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn reply_transition(previous: u64, request: u64, now: u64) -> bool {
+    // The driver starts polling after delivering a frame, which can be
+    // later than our write. In request/reply traffic the next outbound
+    // packet gives an upper estimate of that delay. Never keep extending
+    // the window for a one-way stream or a stale flow.
+    let gap = now.saturating_sub(previous);
+    if previous == 0 || !(88..250).contains(&gap) {
+        return false;
+    }
+    if request > previous {
+        gap < 135 || now.saturating_sub(request) < 115
+    } else {
+        gap < 165
     }
 }
 
@@ -191,6 +266,12 @@ async fn device_to_stack(
     // A virtio frame is the header plus up to 64 KiB.
     let mut buf = vec![0u8; hdr_len + PACKET_BUF + usize::from(vnet)];
     loop {
+        // Windows has exactly one device reader. poll_recv reuses the
+        // device's interrupt event instead of creating two cancellation
+        // events on every empty ring. AsyncDevice::drop wakes that reader.
+        #[cfg(windows)]
+        let n = std::future::poll_fn(|cx| end.device.device.poll_recv(cx, &mut buf)).await?;
+        #[cfg(not(windows))]
         let n = end.device.device.recv(&mut buf).await?;
         if n <= hdr_len {
             continue;
@@ -308,6 +389,31 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::PumpEnd;
+
+    #[cfg(windows)]
+    #[test]
+    fn reply_transition_skips_cold_writes_bursts_and_normal_game_intervals() {
+        use super::reply_transition;
+        assert!(!reply_transition(0, 50, 105));
+        assert!(!reply_transition(1000, 900, 999));
+        for gap in [0, 1, 20, 87, 165, 300, 1000, 8000] {
+            assert!(!reply_transition(1000, 900, 1000 + gap));
+        }
+        for gap in [88, 100, 115, 145, 164] {
+            assert!(reply_transition(1000, 900, 1000 + gap));
+        }
+        // A delayed delivery put the transition beyond the fixed estimate.
+        assert!(reply_transition(1000, 1090, 1168));
+        assert!(!reply_transition(1000, 1090, 1205));
+        assert!(!reply_transition(1000, 1030, 1145));
+        assert!(!reply_transition(1000, 1240, 1250));
+        assert!(!reply_transition(1000, 8960, 9000));
+        // The first check can pass just before frame assembly and the
+        // second one can detect that the poll window is now ending.
+        assert!(!reply_transition(1000, 1060, 1083));
+        assert!(reply_transition(1000, 1060, 1104));
+        assert!(!reply_transition(1000, 1060, 1175));
+    }
 
     struct Recorder(&'static str, Arc<Mutex<Vec<&'static str>>>);
 

@@ -161,6 +161,7 @@ async fn from_downloads(client: &reqwest::Client) -> Result<Release, Error> {
         client,
         location.parse().map_err(|_| INVALID)?,
         Duration::from_secs(12),
+        0,
     )
     .await?;
     manifest_release(version, &read_body(response, 16 * 1024).await?)
@@ -211,6 +212,7 @@ fn client() -> Result<reqwest::Client, Error> {
         .referer(false)
         .user_agent(concat!("Clash-Meow/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none());
     if let Ok(proxy) = crate::system_proxy::status() {

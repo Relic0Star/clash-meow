@@ -27,12 +27,12 @@ tar -tf .\clash-meow-windows-x64.zip
 ISCC.exe .\setup.iss
 ```
 
-输出文件为 `Clash-Meow-0.1.33-windows-x64-Setup.exe`。安装程序只复制清单里的运行文件，从 `defaults/` 读取空白配置和使用说明。默认安装位置为 `%LOCALAPPDATA%\Programs\Clash Meow`。同目录升级和卸载都会保留已有的 `config.yaml` 与 `data/`。
+输出文件为 `Clash-Meow-0.1.35-windows-x64-Setup.exe`。安装程序只复制清单里的运行文件，从 `defaults/` 读取空白配置和使用说明。默认安装位置为 `%LOCALAPPDATA%\Programs\Clash Meow`。同目录升级和卸载都会保留已有的 `config.yaml` 与 `data/`。
 
 
 ## 应用内更新
 
-发布时将版本号同步到 Cargo.toml、clash-meow.rc 和 setup.iss。正式 GitHub Release 的标签使用 v 加版本号，例如 `v0.1.33`。上传同版本的 `Clash-Meow-0.1.33-windows-x64.zip` 和安装程序。两个客户端都从正式版读取绿色包，文件名和大小写须与版本匹配。保持压缩包根目录的文件结构，避免多套一层文件夹。
+发布时将版本号同步到 Cargo.toml、clash-meow.rc 和 setup.iss。正式 GitHub Release 的标签使用 v 加版本号，例如 `v0.1.35`。上传同版本的 `Clash-Meow-0.1.35-windows-x64.zip` 和安装程序。两个客户端都从正式版读取绿色包，文件名和大小写须与版本匹配。保持压缩包根目录的文件结构，避免多套一层文件夹。
 
 每次发布请同时上传 SHA256SUMS.txt，按每行「64 位十六进制 SHA-256、两个空格、完整文件名」列出绿色版和安装版。GitHub API 限流时，客户端从同一仓库最新正式发布的校验文件读取绿色版摘要，下载时核对文件长度和 SHA-256。只替换程序、驱动、许可和前端文件。更新包缺失或缺少摘要时，界面提供发布页入口。
 

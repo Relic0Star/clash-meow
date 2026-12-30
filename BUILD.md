@@ -66,11 +66,15 @@ cargo test --manifest-path meow-rs-core/meow-proxy-0.32.0/Cargo.toml --target-di
 
 从 `0.32.0-clash.6` 起，构建脚本额外启用 `trusttunnel-h3`，同时提供 TrustTunnel HTTP/2 和 HTTP/3。使用 `-Test` 会运行两种传输的协议测试和本地 HTTP/2 集成测试。运行 `node verify-protocols.cjs clash-meow-windows-x64 --ui` 可复测链接导入、压缩订阅、异常回滚、节点选择与本地转发。
 
-普通权限 TUN 服务会校验安装包中的内核。重新构建并测试可信内核后，用 `Get-FileHash .\release-windows\meow.exe -Algorithm SHA256` 核对 `src/api/service/windows.rs` 中的 `KERNEL`，在打包管理器前同步校验值。升级已有服务时请在安装程序中勾选「安装 TUN 服务」，或关闭 TUN 和网络保护后点击「概览 → TUN 模式」旁的齿轮，选择「修复服务」。
+普通权限 TUN 服务会校验安装包中的内核。重新构建并测试可信内核后，用 `Get-FileHash .\release-windows\meow.exe -Algorithm SHA256` 核对 `src/api/service/windows.rs` 中的 `KERNEL`，同步校验值后重新编译管理器。即使版本号相同，重新链接也可能改变文件摘要。打包脚本在写入发布目录前核对管理器与 Cargo.toml 中的版本号，并让待打包的管理器校验内核和驱动的 SHA-256。这一步不会载入配置、启动内核或操作服务。升级已有服务时请在安装程序中勾选「安装 TUN 服务」，或关闭 TUN 和网络保护后点击「概览 → TUN 模式」旁的齿轮，选择「修复服务」。
 
 在有 Explorer 的 Windows 桌面上使用 PowerShell 7.4 或更高版本运行 `.\verify-webview.ps1 -Directory <解压目录>`。脚本在临时目录使用独立的管理端口、WebView2 数据目录和回环连接，检查最小化、快速重开、多次关窗后进程释放、同一条 CONNECT 连接持续收发及托盘退出。测试不启用系统代理或 TUN。
 
 默认编译 WebView2 桌面界面。旧版 egui 源码保留在 `legacy-desktop` 可选功能中，可通过 `cargo check --locked --features legacy-desktop` 检查。
+
+应用内更新使用同一次下载任务内的断点续传。出现短暂网络中断或服务器临时故障时，ZIP 最多自动重试一次，整个文件下载限时五分钟。服务端返回 206 时须精确匹配已收字节数和原文件总长，返回 200 时会从头接收。重试仍校验原始 SHA-256。对下载请求的 403、429、带 `Retry-After` 的错误、校验失败或磁盘错误不会自动重试。关闭客户端后不保留未完成的文件。
+
+用 `cargo test --locked updates::transfer::tests` 在回环环境验证断线、续传、重试上限、哈希不匹配和临时文件清理。加上 `-- --ignored --test-threads=1` 会请求 GitHub 公开版本的末尾 32 KiB，并用正常接口和模拟限流后的备用接口分别下载及核对更新包。联网测试不会运行下载的程序。
 
 在已安装 Playwright 和 Edge 的 Windows 环境中，运行下面的命令。使用 `--large` 将并发回环连接数从 48 增至 240。
 
@@ -78,6 +82,8 @@ cargo test --manifest-path meow-rs-core/meow-proxy-0.32.0/Cargo.toml --target-di
 node verify-performance.cjs clash-meow-windows-x64 --check --snapshot --large --resources --long --compact --retained
 node verify-performance.cjs clash-meow-windows-x64 --check --snapshot --large --resources --long --compact --retained --fresh
 node verify-ui-load.cjs clash-meow-windows-x64
+node verify-ui-load.cjs clash-meow-windows-x64 --large
+node verify-ui-load.cjs clash-meow-windows-x64 --rules
 ```
 
 性能脚本会启动独立的管理器、Meow 和无窗口 Edge，使用临时目录、动态端口、180 个模拟节点和 3,000 条域名规则。它不会启用系统代理或 TUN。对比旧版时，传入旧版解压目录并去掉旧版不支持的接口检查参数。
@@ -93,9 +99,19 @@ node verify-ui-load.cjs clash-meow-windows-x64
 
 大列表脚本用 3,000 个模拟节点检查分页、选中项、搜索、自动选择、离屏测速和旧批次取消。它还会检查导入和保存期间的页面跳转、重复提交和内核停止状态。使用 `--baseline` 记录旧版表现。
 
+另跑一次 `--large`，用 12,000 个模拟节点检查国家搜索、连续七次加载更多、选中项回到原位置和键盘操作。脚本在 Edge 中计时到布局完成，单位为毫秒。旧版加上 `--baseline` 可以跳过卡片复用断言。比较两个版本时应使用相同的浏览器和窗口大小，交替运行多轮并取中位数。
+
+`--rules` 用 50,000 条模拟规则分别记录首次搜索、后续筛选和连续加载七页的布局耗时。它会核对原始序号、跨列匹配、无结果和末页不足 200 条的情况，并确认刷新后不再显示旧规则。测试旧包时可以追加 `--baseline`。
+
+使用 `node verify-compat.cjs clash-meow-windows-x64 --faults` 可检查兼容进程意外退出、自动重试、失败提示和恢复。仅结束测试实例启动的兼容进程。加上 `--endurance=200` 可额外检查连续切换期间的进程数、句柄及内存。
+
 ## 订阅与链路切换
 
 在 Windows 运行 `node verify-switch.cjs <解压目录>`，脚本会创建 180 个模拟节点和 3,000 条域名规则，分别测试订阅、链式代理、代理模式和应用分流，核对策略组、规则和 Meow 子进程 PID。普通模式切换还会验证已建立的 HTTP CONNECT 回环隧道能继续收发数据。测试旧包时追加 `--baseline`，允许进程重启。脚本使用独立的回环端口，不会开启 TUN。
+
+追加 `--large` 测试 1,500 个节点和 24,000 条域名规则。配置超过约 1.5 MiB 时，Base64 编码的请求可能超过控制器的 2 MiB 上限。内置 Meow 在默认工作目录中可通过临时文件重载最多 16 MiB 的 YAML。临时文件使用随机名称，Windows 在句柄关闭时删除。新版 TUN 服务只接收经过身份校验的配置正文，重新验证并在服务私有目录中生成文件，不接受客户端提供的路径。旧服务、自定义内核、外部配置目录或无法写入临时文件时，大配置沿用重启流程。
+
+完整替换路由会结束旧策略的 TCP 连接。测试在新路由上重新建连并收发数据，同时验证单纯切换代理模式、配置被拒绝或规则未生效时原连接仍能收发。单独切换模式时，管理器仅在磁盘内容与上次写入的规范配置完全一致时复用序列化结果。用 `--large --external-home` 可以验证自定义目录下的回退流程，脚本会监测重载临时文件的创建和清理。
 
 控制器、端口和启动参数兼容时，管理器通过本地 Meow 的 `PUT /configs` 更新运行配置，保留实际 TUN 开关及启动时选定的地址，校验链路和网卡状态后再保存。仅运行时配置带有启用状态，订阅和磁盘上的基础配置不记录临时网卡状态。配置超过接口大小限制、控制器不在本机或监听参数变化时沿用完整重启流程。内核切换规则时可能关闭现有 TCP 连接，Fake-IP 地址池变化时可能重建网卡。
 
@@ -153,10 +169,14 @@ node verify-ui-load.cjs clash-meow-windows-x64
 
 从 `0.32.0-clash.5` 起，Windows 原生 UDP 会话可使用线程内复用的缓冲区组帧，将回包直接写入 Wintun。遇到拥堵时，该会话后续回包也走原有有界队列，以保持顺序。关闭网卡时先收回写入权限。传输期间只更新空闲截止时间，计时器触发后再检查最新截止时间。
 
+从 `0.32.0-clash.11` 起，Windows UDP 快速回写会记录同一网卡最近一次写入的时间。在 Wintun 0.14.1 从轮询转入等待的短暂区间内，回写任务会先让出执行权，降低回包等到下一包才送达的概率。首包、紧邻的突发包和通常的游戏发包间隔无需等待。该措施不修改驱动、不重发业务包，也不注入唤醒包。无间隔压测可能增加 CPU 开销。详见 [Wintun 上游的通知竞态修复](https://git.zx2c4.com/wintun/commit/?id=ec0a6b98456fe1ba52567bb2add4bbf5f64315a1)。
+
 Windows 每个工作线程复用连接表缓冲区，每次新流仍从系统读取最新进程归属。无网卡兼容使用一个进程规则匹配游戏及加速器名单。配置仅修改非活动名单时，管理器不会重载内核。
 
 - `node verify-app-routing.cjs <解压目录> --bench` 通过本地混合端口验证无网卡兼容，记录本机短 TCP 连接和持续 UDP 往返耗时。
 - 管理员运行 `node verify-games.cjs <解压目录> --ui` 验证游戏分流、UDP、切换订阅和界面。使用 `--bench` 替换 `--ui` 可测量本机模拟 SOCKS5 出口下 TUN 的服务器先发消息、UDP 首包、持续收发及突发往返耗时。追加 `--paced` 可在各次连续请求之间等待 8 毫秒，追加 `--long` 可将连续采样扩展至 10,000 次。脚本单独统计超过 250 毫秒的回包和突发丢包。用 `--playback` 替换 `--bench` 可按每秒 125 个包的目标速率独立发出 1,500 个数据报并统计往返时间，不等待上一包的回复。使用 `--playback --long` 可按相同节奏发送 10,200 个包，检查丢失和超时。无间隔压力测试保留 250 毫秒阈值，`steadyLost` 统计超时次数，`late` 统计后续收到的超时包，`unreturned` 表示测试结束时仍未收到的包。
+- 用 `--bench --stress --resources` 连续收发 80,000 个包，追加 `--long` 可扩展至 500,000 个包。脚本统计临时内核进程的 CPU 时间和每包平均开销。往返时间分位数排除最初的 200 个预热包，超时计数覆盖全部请求。可用 `--playback --long --resources` 复测固定速率。两项均测量本机 TUN 和回环出口，无法反映公网节点的链路延迟。
+- 用 `--playback --parallel` 同时运行 8 条 UDP 流，每 8 毫秒分别发送一个 72 至 1,280 字节的数据报。脚本按流核对序号、完整内容和出口计数，并记录重复、串流和超时。
 - TUN 测试独占临时虚拟网卡、`192.0.2.0/29` 和有效期两分钟的测试主机路由 `192.0.2.55/32`，退出时清理。请串行运行。不会启用默认路由、系统代理或 DNS 劫持。结果只反映本机转发成本。
 
 ## 加速器优先
@@ -170,6 +190,12 @@ Windows 每个工作线程复用连接表缓冲区，每次新流仍从系统读
 ## Windows 网卡和安装升级回归测试
 
 在管理员 PowerShell 中运行 `node verify-tun-switch.cjs <解压目录>`。脚本使用真实的独立 Wintun 网卡和 198.19.232.1/30，运行前请确认该地址空闲。自动路由、接口探测和 DNS 劫持均关闭。脚本检查跨 Fake-IP 配置切换、模式切换、分流、加速器避让、重启、偏好恢复、关闭后的连接状态和再次开启耗时。已有其他虚拟网卡接管公网路由时，可追加 `--expect-conflict` 强制验证自动检测。对比旧版时追加 `--baseline`。
+
+追加 `--large` 可在 24,000 条规则下复测订阅和分流切换，核对网卡 GUID、直启内核的进程 PID，并检查磁盘上没有遗留重载配置。`--cycles` 会连续开关 20 次，检查运行状态、保存的偏好及每次开关的耗时。直启内核还会在开关前后采样句柄和线程数量。加上 `--background` 可测试界面所用的后台开启接口，分别记录请求受理、启动期间最慢的状态读取和网卡就绪时间。
+
+构建脚本的 `-Test` 会运行不需要管理员权限的 TUN 测试。Windows 收包使用单个读取任务，复用设备的中断事件。更新 `tun-rs` 后，应复测空闲时关闭网卡、连续开关和多路并发收包。
+
+Windows 上的 UDP 快速回写会在驱动即将结束轮询的短暂时段让出执行权，并在提交数据前复查时间。此举缓解了 [Wintun 上游记录的漏唤醒问题](https://git.zx2c4.com/wintun/commit/?id=ec0a6b98456fe1ba52567bb2add4bbf5f64315a1)，没有改动随包的签名驱动，也不会重发已提交的数据。高频、无间隔收发可能增加 CPU 开销。更换驱动时应同时复测固定速率、多流和无间隔压力场景，再评估是否仍需该处理。
 
 运行 `.\verify-installer.ps1 -Directory <解压目录> -Compiler <ISCC.exe 路径>` 可编译独立测试安装程序。它在临时目录创建两个模拟旧版托盘窗口，验证只退出目标实例、保留配置和订阅、替换程序文件。测试不创建快捷方式或卸载项，不启动安装后的客户端。实际跨权限提升需要手动确认。
 

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{app_routing::document, config::Config};
 use axum::{
-    body::Bytes,
+    body::{to_bytes, Body},
     http::{HeaderMap, Method, Uri},
     response::Response,
 };
@@ -227,23 +227,27 @@ struct Target {
     auth: String,
     protected: bool,
     initial: Config,
+    destination: live_reload::Destination,
 }
 impl Target {
-    fn reload(&self, body: &[u8]) -> Result<Value> {
+    fn reload(&self, body: &[u8]) -> Result<live_reload::Document> {
         ensure!(!self.protected);
-        let b: Value = serde_json::from_slice(body)?;
-        let bytes = STANDARD.decode(
-            b["payload"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("payload"))?,
-        )?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reload<'a> {
+            payload: &'a str,
+        }
+        let b: Reload<'_> = serde_json::from_slice(body)?;
+        let bytes = STANDARD.decode(b.payload)?;
+        ensure!(bytes.len() <= live_reload::MAX_DOCUMENT);
         let mut c: Config = serde_yaml::from_slice(&bytes)?;
         normalize(&mut c, &self.addr, &self.secret)?;
         c.tun = self.initial.tun.clone();
         ensure!(live_reload::compatible(&self.initial, &c));
-        Ok(
-            json!({"payload":STANDARD.encode(document(&c,bytes.starts_with(b"find-process-mode: always\n"))?)}),
-        )
+        let yaml = document(&c, bytes.starts_with(b"find-process-mode: always\n"))?;
+        self.destination
+            .prepare(&yaml)
+            .ok_or_else(|| anyhow::anyhow!("reload unavailable"))
     }
 }
 async fn route(
@@ -251,12 +255,26 @@ async fn route(
     m: Method,
     uri: Uri,
     h: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<Response, StatusCode> {
     if h.get("authorization").and_then(|v| v.to_str().ok()) != Some(t.auth.as_str()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let p = uri.path();
+    // Only an authenticated config PUT may exceed the usual request limit.
+    // Do not read the body of an unauthorized or protected reload.
+    let reload = m == Method::PUT && p == "/configs";
+    let limit = if reload {
+        if t.protected {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        base64::encoded_len(live_reload::MAX_DOCUMENT, true).unwrap() + 64
+    } else {
+        2 * 1024 * 1024
+    };
+    let body = to_bytes(body, limit)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let member = p
         .strip_prefix("/proxies/")
         .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'));
@@ -276,6 +294,7 @@ async fn route(
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut req = t.client.request(m.clone(), url).bearer_auth(&t.secret);
+    let staged;
     match (m, p) {
         (
             Method::GET,
@@ -298,7 +317,12 @@ async fn route(
             req = req.json(&json!({"mode":mode}));
         }
         (Method::PUT, "/configs") if !t.protected => {
-            req = req.json(&t.reload(&body).map_err(|_| StatusCode::BAD_REQUEST)?);
+            let target = t.clone();
+            staged = tokio::task::spawn_blocking(move || target.reload(&body))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            req = req.json(&staged);
         }
         _ => return Err(StatusCode::FORBIDDEN),
     }
@@ -310,6 +334,17 @@ async fn route(
     let response = req.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
     let status = response.status();
     if !status.is_success() {
+        // Preserve a pre-commit bind rejection without exposing the worker's
+        // private address or error text. The manager can keep the active TUN.
+        if reload
+            && status == StatusCode::SERVICE_UNAVAILABLE
+            && response
+                .json::<Value>()
+                .await
+                .is_ok_and(|v| live_reload::dns_conflict(&v))
+        {
+            return Ok((status, Json(json!({"code":"dns_bind_conflict"}))).into_response());
+        }
         return Ok(status.into_response());
     }
     let snapshot = response.headers().get("x-meow-snapshot").cloned();
@@ -398,6 +433,7 @@ pub(super) async fn serve(
     let reply = Gateway {
         port: listener.local_addr()?.port(),
         key: token()?,
+        large_reload: !protected && live_reload::Destination::local_home(),
     };
     let target = Target {
         client: reqwest::Client::builder()
@@ -410,6 +446,11 @@ pub(super) async fn serve(
         auth: format!("Bearer {}", reply.key),
         initial: config,
         protected,
+        destination: if reply.large_reload {
+            live_reload::Destination::Local(path)
+        } else {
+            live_reload::Destination::InlineOnly
+        },
     };
     let target = Arc::new(target);
     let app = Router::new().fallback(route).with_state(target.clone());
@@ -505,6 +546,7 @@ mod tests {
         assert_eq!(c.proxies.as_ref().unwrap()[0].details["port"], old_port);
         let t = Target {
             initial,
+            destination: live_reload::Destination::InlineOnly,
             addr: addr.into(),
             client: reqwest::Client::new(),
             secret: "test-only".into(),
@@ -516,7 +558,7 @@ mod tests {
                 .unwrap()
         };
         assert!(t.reload(&encode(&config)).is_err());
-        let reloaded = t.reload(&encode(&c)).unwrap();
+        let reloaded = serde_json::to_value(t.reload(&encode(&c)).unwrap()).unwrap();
         let doc = STANDARD
             .decode(reloaded["payload"].as_str().unwrap())
             .unwrap();
@@ -622,6 +664,84 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn gateway_stages_large_reload_only_after_validation_and_keeps_the_lease() {
+        let legacy: Gateway = serde_json::from_value(json!({"port":1,"key":"test"})).unwrap();
+        assert!(!legacy.large_reload);
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("meow");
+        let root = home.clone();
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        let mock = Router::new().route(
+            "/configs",
+            axum::routing::put(move |Json(v): Json<Value>| async move {
+                assert!(v.get("payload").is_none());
+                let name = v["path"].as_str().unwrap();
+                assert!(name.starts_with(".meow-reload-") && !name.contains(['/', '\\']));
+                let yaml = std::fs::read_to_string(root.join(name)).unwrap();
+                assert!(yaml.starts_with("find-process-mode: always\n"));
+                let c: Config = serde_yaml::from_str(&yaml).unwrap();
+                assert!(c.tun.unwrap().enable);
+                assert_eq!(c.secret.as_deref(), Some("private"));
+                assert_eq!(c.rules.unwrap().len(), 32000);
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"message":"dns.listen private bind failed: in use"})),
+                )
+            }),
+        );
+        let worker = tokio::spawn(async move { axum::serve(socket, mock).await.unwrap() });
+        let mut initial = fixture();
+        normalize(&mut initial, &addr, "private").unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let t = Target {
+            initial,
+            addr,
+            client: client.clone(),
+            secret: "private".into(),
+            auth: "Bearer test".into(),
+            protected: false,
+            destination: live_reload::Destination::Local(dir.path().join("config.yaml")),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/configs", listener.local_addr().unwrap());
+        let app = Router::new().fallback(route).with_state(Arc::new(t));
+        let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut c = fixture();
+        c.rules = Some(
+            (0..32000)
+                .map(|i| format!("DOMAIN,edge-{i}.downloads.application.test.invalid,DIRECT"))
+                .collect(),
+        );
+        let payload = STANDARD.encode(document(&c, true).unwrap());
+        assert!(payload.len() > 2 * 1024 * 1024);
+        let invalid = client
+            .put(&url)
+            .bearer_auth("test")
+            .json(&json!({"path":"other.yaml","payload":payload}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert!(!home.exists());
+        let result = client
+            .put(&url)
+            .bearer_auth("test")
+            .json(&json!({"payload":payload}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            result.json::<Value>().await.unwrap(),
+            json!({"code":"dns_bind_conflict"})
+        );
+        assert_eq!(std::fs::read_dir(home).unwrap().count(), 0);
+        gateway.abort();
+        worker.abort();
+    }
+
+    #[tokio::test]
     async fn authenticated_gateway_filters_control_api() {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
@@ -636,6 +756,7 @@ mod tests {
         normalize(&mut initial, &addr.to_string(), "private").unwrap();
         let mut t = Target {
             initial,
+            destination: live_reload::Destination::InlineOnly,
             addr: addr.to_string(),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             secret: "private".into(),
@@ -657,7 +778,7 @@ mod tests {
                 method,
                 Uri::from_static(p),
                 h,
-                Bytes::new(),
+                Body::empty(),
             )
         };
         assert_eq!(
@@ -708,6 +829,7 @@ mod tests {
             gateway: Gateway {
                 port: 1,
                 key: String::new(),
+                large_reload: false,
             },
             pid,
         };

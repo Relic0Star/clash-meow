@@ -68,6 +68,18 @@ class Tray {
  foreach($name in 'clash-meow.exe','meow.exe','wintun.dll','frontend\meow.js'){
    if((Get-FileHash "$target\$name").Hash -ne (Get-FileHash "$source\$name").Hash){throw "Incorrect upgrade file $name"}
  }
+ $kernelHash=(Get-FileHash -LiteralPath "$target\meow.exe" -Algorithm SHA256).Hash
+ $driverHash=(Get-FileHash -LiteralPath "$target\wintun.dll" -Algorithm SHA256).Hash
+ foreach($check in @(
+   @{Pair="${kernelHash}:$driverHash";Code=0},
+   @{Pair="${driverHash}:$driverHash";Code=1},
+   @{Pair="${kernelHash}:$kernelHash";Code=1}
+ )){
+   $verify=Start-Process -FilePath "$target\clash-meow.exe" -WorkingDirectory $target -ArgumentList @('--check-tun-bundle',$check.Pair) -WindowStyle Hidden -PassThru -Wait
+   if($verify.ExitCode -ne $check.Code){throw 'Installed manager did not enforce its compiled kernel and driver pins'}
+ }
+ if([IO.File]::ReadAllText("$target\config.yaml") -ne '# preserved' -or [IO.File]::ReadAllText("$target\data\profiles.json") -ne '{"preserved":true}'){throw 'Bundle checks loaded or changed user settings'}
+ 'PASS installed manager accepted the shipped pins and rejected mismatched kernel and driver without loading a profile.'
  'PASS Setup quit the target via WM_COMMAND 1002, preserved existing data, installed new files and left the other instance running.'
  # A still-locked core must abort before Setup overwrites even the first file.
  [IO.File]::WriteAllText("$target\clash-meow.exe",'preserve-while-busy')

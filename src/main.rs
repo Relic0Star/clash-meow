@@ -34,6 +34,12 @@ use ui::webview;
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    // Packaging checks the pins in this exact executable before copying
+    // anything. Do not open a profile, request elevation or contact a service.
+    #[cfg(windows)]
+    if let Some(pair) = args.check_tun_bundle {
+        std::process::exit(i32::from(!api::service::platform::matches_bundle(&pair)));
+    }
     #[cfg(windows)]
     if let Some(owner) = args.tun_worker {
         return api::service::dispatch(owner).map_err(Into::into);

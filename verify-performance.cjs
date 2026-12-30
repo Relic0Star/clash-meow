@@ -91,6 +91,29 @@ async function freePort(){
   };
   await p.evaluate(()=>{window.chart=document.querySelector('#stats .chart');window.counter=document.querySelector('#stats .num')});
   await poll('overview idle');
+  const checkWarnings=async route=>{
+   const phases=await p.evaluate(async route=>{
+    const orig=window.fetch,warning=document.querySelector('#warning'),seen=[];
+    let message,requests=0;
+    window.fetch=async(url,options)=>{
+     const response=await orig(url,options);
+     if(!String(url).includes('/api/ui/'+route))return response;
+     requests++;
+     const data=await response.json();
+     if(message)data.compatWarning=message;
+     return Response.json(data);
+    };
+    try{
+     for(message of ['正在恢复 TUIC、SSR 和 Hysteria 1 节点','兼容进程未能恢复，请重启内核','兼容进程未能恢复，请重启内核',null]){
+      await window.tick();seen.push(warning.hidden?'':warning.textContent);
+     }
+     return {seen,requests};
+    }finally{window.fetch=orig}
+   },route);
+   assert.deepEqual(phases,{seen:['正在恢复 TUIC、SSR 和 Hysteria 1 节点','兼容进程未能恢复，请重启内核','兼容进程未能恢复，请重启内核',''],requests:4});
+   console.log('PASS compatibility retry, persistent failure and recovery on',route);
+  };
+  if(process.argv.includes('--check'))await checkWarnings('runtime');
   const clients=[];
   const connect=async()=>{
 
@@ -130,6 +153,7 @@ async function freePort(){
   await go('connections');assert.equal(await p.locator('#list .line').count(),Math.min(200,active));
   if(active>200){await go('more');assert.equal(await p.locator('#list .line').count(),active)}
   await poll('connections');
+  if(process.argv.includes('--check'))await checkWarnings('connections');
   if(process.argv.includes('--snapshot')){
    const read=async revision=>{
     const r=await api('/api/ui/connections'+(revision?'?revision='+revision:''));
@@ -169,7 +193,18 @@ async function freePort(){
    assert.equal(await p.locator('#list .line').count(),count);
    await p.fill('#search','127.0.0.1');
    assert.equal(await p.locator('#list .line').count(),Math.min(count,200));
+   if(count>200){
+    const first=await p.locator('#list .line').first().elementHandle();
+    await go('more');
+    assert.equal(await p.locator('#list .line').count(),count);
+    assert.equal(await p.locator('#list [data-action=more]').count(),0);
+    if(process.argv.includes('--retained'))assert(await first.evaluate(el=>el.isConnected));
+    await first.dispose();
+    await p.fill('#search','not-a-loopback-connection.invalid');
+    assert.equal(await p.locator('#list .line').count(),0);
+   }
    await p.fill('#search','');
+   assert.equal(await p.locator('#list .line').count(),Math.min(count,200));
    console.log('PASS stable list, live traffic and equal-count replacement');
   }
   await go('logs');await poll('logs');

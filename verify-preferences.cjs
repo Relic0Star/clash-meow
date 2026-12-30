@@ -153,6 +153,18 @@ async function freePort(){
     await go(a);if(a==='home'){assert.equal(await p.innerText('#heading'),title);await screenshot(code+'-home')}
     assert.equal(await p.locator('main').evaluate(e=>e.scrollWidth<=e.clientWidth+1),true,code+' layout '+a);
     assert(await dark(),code+' night mode '+a);
+    if(code==='en'&&['chain','apps'].includes(a)){
+     // These pages dispatch their own editor actions. The sidebar still applies
+     // globally and must leave the editor (including unsaved changes) in place.
+     const editor=await p.locator('#view > *').first().elementHandle();
+     await go('nightShortcut');
+     assert.equal(await dark(),false,'sidebar toggles light on '+a);
+     assert.equal(await shortcut.getAttribute('aria-pressed'),'false');
+     await go('nightShortcut');
+     assert.equal(await dark(),true,'sidebar toggles dark on '+a);
+     assert(await editor.evaluate(el=>el.isConnected),'preserve '+a+' editor');
+     await editor.dispose();
+    }
     if(a==='settings')assert.equal(await night.evaluate(b=>getComputedStyle(b).paddingInlineStart),'3px',code+' switch thumb fit');
     if(code==='zh-CN'&&['security','chain','settings'].includes(a))await screenshot('night-'+a);
     if(code==='en'){
@@ -196,21 +208,42 @@ async function freePort(){
     }
    }
   }
-  mode='download';await go('checkVersion');
+  // An old startup status response must not cancel a newer download's poll.
+  let releaseIdle,seenIdle;
+  const oldIdle=new Promise(r=>releaseIdle=r),startedIdle=new Promise(r=>seenIdle=r);
+  await p.route('**/api/updates/status',async r=>{
+   const json=progress();seenIdle();await oldIdle;await r.fulfill({json});
+  },{times:1});
+  mode='download';await p.reload();await wait();await startedIdle;await go('settings');await go('checkVersion');
   await p.waitForFunction(()=>document.querySelector('.preferences [data-action=release]').textContent==='下载更新');
   await go('release');await p.waitForFunction(()=>document.querySelector('#updateProgress').value===35);
+  releaseIdle();
   assert(await p.isDisabled('[data-action=checkVersion]'));await screenshot('download');
   await go('home');assert.match(await p.innerText('#updateBanner'),/35%/);
-  phase='failed';await p.waitForFunction(()=>document.querySelector('#updateBanner').textContent.includes('校验失败'));
+  phase='failed';await p.waitForFunction(()=>document.querySelector('#updateBanner').textContent.includes('校验失败'),null,{timeout:3500});
+  console.log('PASS delayed idle response cannot stop download progress');
   await go('settings');await go('manualRelease');await p.waitForTimeout(120);
   assert.equal(opens,2);assert.equal(downloads,1);
   await go('release');await p.waitForFunction(()=>document.querySelector('#manualRelease').hidden);
   assert.equal(downloads,2);
   phase='verifying';await p.waitForFunction(()=>document.querySelector('#checkStatus').innerText.includes('正在校验'));
   phase='ready';await p.waitForFunction(()=>document.querySelector('#checkStatus').innerText.includes('已就绪'));
-  await p.reload();await wait();await go('settings');
+  // Reopening the window can restore a verified download during a slow
+  // version check. Its ready state takes priority over the older check.
+  let releaseReady,seenReady;
+  const delayedReady=new Promise(r=>releaseReady=r),startedReady=new Promise(r=>seenReady=r);
+  await p.route('**/api/updates/status',async r=>{
+   seenReady();await delayedReady;await r.fulfill({json:progress()});
+  },{times:1});
+  mode='slow';await p.reload();await wait();await startedReady;await go('settings');
+  await go('checkVersion');assert.equal(await p.getAttribute('[data-action=checkVersion]','aria-busy'),'true');
+  releaseReady();
   assert(await dark());assert.equal(await night.getAttribute('aria-checked'),'true');
   await p.waitForFunction(()=>document.querySelector('.preferences [data-action=release]').textContent==='重启并更新');
+  await p.waitForFunction(()=>document.querySelector('[data-action=checkVersion]').getAttribute('aria-busy')==='false');
+  assert.equal(await p.innerText('.preferences [data-action=release]'),'重启并更新');
+  assert(await p.isVisible('.preferences [data-action=release]'));
+  console.log('PASS restored ready update survives an earlier version check');
   await go('release');await go('cancel');assert.equal(installs,0);
   await go('release');await p.locator('#confirm').click();await wait();
   assert.equal(installs,1);assert.equal(opens,2);

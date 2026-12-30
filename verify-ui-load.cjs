@@ -38,6 +38,51 @@ async function free(){
   const idle=()=>p.waitForSelector('body:not(.pending):not(.switching)',{state:'attached'});
   const go=async a=>{await p.locator('[data-action="'+a+'"]:visible').first().click();await idle()};
   await p.goto(origin);await idle();await p.waitForSelector('.node.selected');
+  if(process.argv.includes('--rules')){
+   let dataset=Array.from({length:50000},(_,i)=>({
+    type:i%2?'DomainSuffix':'Domain',payload:(i%4?'service-':'edge-')+i+'.example.invalid',proxy:i%3?'DIRECT':'Pick'
+   }));
+   await p.route('**/api/core/rules',r=>r.fulfill({json:{rules:dataset}}));
+   await go('rules');await p.waitForSelector('#list .rule:nth-child(201)');
+   const report=await p.evaluate(()=>{
+    const list=document.querySelector('#list'),search=document.querySelector('#search');
+    const measure=fn=>{const start=performance.now();fn();void list.offsetHeight;return +(performance.now()-start).toFixed(1)};
+    const filter=q=>measure(()=>{search.value=q;search.dispatchEvent(new Event('input',{bubbles:true}))});
+    const first=filter('EDGE-'),times=[];
+    for(let i=0;i<3;i++)for(const q of ['edge-2','edge-24','service-','service-34','example.invalid pick','edge-'])times.push(filter(q));
+    const initial=list.querySelector('.rule:nth-child(2)'),counts=[],pages=[];
+    const caption=list.querySelector('[data-action=more]')?.textContent;
+    for(let i=0;i<7;i++){
+     const more=list.querySelector('[data-action=more]');
+     pages.push(measure(()=>more.click()));counts.push(list.querySelectorAll('.rule').length-1);
+    }
+    const retained=initial===list.querySelector('.rule:nth-child(2)');
+    const ordered=[...list.querySelectorAll('.rule')].slice(1).every((r,i)=>r.firstElementChild.textContent===String(4*i+1)&&r.children[2].textContent==='edge-'+(4*i)+'.example.invalid');
+    filter('  DOmainsUFFIX sErvice-49999  ');
+    const last=[...list.querySelectorAll('.rule:last-child span')].map(s=>s.textContent);
+    filter('match-nothing');const empty=list.querySelectorAll('.rule').length;
+    filter('edge-24');const button=list.querySelector('[data-action=more]');
+    const partial=[list.querySelectorAll('.rule').length-1,!!button];
+    button.click();
+    const tail=[list.querySelectorAll('.rule').length-1,!!list.querySelector('[data-action=more]'),list.querySelector('.rule:last-child span').textContent];
+    filter('');const reset=list.querySelectorAll('.rule').length-1;
+    return {first,times,pages,counts,caption,retained,ordered,last,empty,partial,tail,reset};
+   });
+   console.log('50000 rules, search and page layout ms',JSON.stringify(report));
+   assert.match(report.caption,/12500/);assert(report.ordered);
+   assert.deepEqual(report.counts,[400,600,800,1000,1200,1400,1600]);
+   assert.deepEqual(report.last,['50000','DomainSuffix','service-49999.example.invalid','DIRECT']);
+   assert.equal(report.empty,1);assert.deepEqual(report.partial,[200,true]);assert.equal(report.reset,200);
+   const subset=dataset.filter(r=>r.payload.startsWith('edge-24'));
+   assert.deepEqual(report.tail,[subset.length,false,String(dataset.indexOf(subset.at(-1))+1)]);
+   if(!baseline)assert(report.retained,'pagination replaced the first rule');
+   await p.fill('#search','edge-');
+   dataset=[{type:'Domain',payload:'edge-replaced.invalid',proxy:'REJECT'}];
+   await go('refresh');assert.equal(await p.locator('#list .rule').count(),2);
+   assert.match(await p.innerText('#list'),/edge-replaced\.invalid/);
+   assert.equal(await p.locator('#list [data-action=more]').count(),0);
+   assert.deepEqual(errors,[]);return;
+  }
   const stats=await p.evaluate(async()=>{
    const start=performance.now();
    document.querySelector('nav [data-action=nodes]').click();
@@ -51,6 +96,60 @@ async function free(){
    return {initial,open:Math.round(ready-start),filters:times};
   });
   console.log('3000-node group, visible cards and elapsed ms',stats);
+  if(process.argv.includes('--large')){
+   // More names than the region lookup cache. A single user search should
+   // not have to detect every country again on each additional keystroke.
+   const many=Array.from({length:12000},(_,i)=>['Tokyo','Singapore','HK','Los Angeles','Frankfurt','London'][i%6]+' West '+i);
+   for(const name of many)proxies[name]={name,type:'Trojan',history:[]};
+   proxies.Pick.all=many;proxies.Pick.now=many[999];
+   await go('refresh');
+   const results=await p.evaluate(async()=>{
+    const list=document.querySelector('#list'),input=document.querySelector('#search');
+    const measure=fn=>{const t=performance.now();fn();void list.offsetHeight;return +(performance.now()-t).toFixed(1)};
+    const filter=q=>measure(()=>{input.value=q;input.dispatchEvent(new Event('input',{bubbles:true}))});
+    const first=filter('日本'),times=[];
+    for(let i=0;i<3;i++)for(const q of ['新加坡','英国','香港','德国','日本'])times.push(filter(q));
+    const matches=list.querySelectorAll('.pick').length;
+    filter('');
+    const original=list.querySelector('.pick[data-value="Tokyo West 0"]');
+    const firstHeight=original.parentElement.getBoundingClientRect().height;
+    const placeholderHeight=list.querySelector('.grid').lastElementChild.getBoundingClientRect().height;
+    const pages=[],counts=[],selected=[];
+    for(let i=0;i<7;i++){
+     const more=list.querySelector('[data-action=more]');
+     pages.push(measure(()=>more.click()));
+     while(document.body.classList.contains('pending'))await new Promise(r=>setTimeout(r,0));
+     counts.push(list.querySelectorAll('.pick').length);
+     selected.push(list.querySelectorAll('.node.selected').length);
+    }
+    const names=[...list.querySelectorAll('.pick')].map(b=>b.dataset.value);
+    return {first,median:times.sort((a,b)=>a-b)[7],pages,matches,counts,selected,firstHeight,placeholderHeight,retained:original.isConnected,names};
+   });
+   const {names:rendered,...report}=results;
+   console.log('12000 nodes, search and page layout ms',JSON.stringify(report));
+   assert.equal(report.matches,200);
+   assert.deepEqual(report.counts,[400,600,800,1000,1200,1400,1600]);
+   assert(report.selected.every(n=>n===1));
+   assert.deepEqual(rendered,many.slice(0,1600));
+   if(!baseline)assert(report.retained,'loading more should preserve existing cards');
+   const endCard=p.locator('.pick').last();
+   await endCard.focus();
+   await p.waitForFunction(()=>{const r=document.activeElement.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight});
+   await p.keyboard.press('Enter');await idle();
+   assert.equal(proxies.Pick.now,many[1599]);
+   assert.equal(await p.locator('.node.selected .pick').getAttribute('data-value'),many[1599]);
+   await p.fill('#search','Tokyo West 1199');
+   const subset=many.filter(n=>n.includes('Tokyo West 1199'));
+   assert.deepEqual(await p.locator('.pick').evaluateAll(items=>items.map(el=>el.dataset.value)),subset);
+   assert.equal(await p.locator('.node.selected').count(),0);
+   assert.equal(await p.locator('[data-action=more]').count(),0);
+   await p.fill('#search','');await go('more');
+   assert.equal(await p.locator('.pick').count(),400);
+   assert.equal(await p.locator('.node.selected .pick').getAttribute('data-value'),many[1599]);
+   console.log('PASS offscreen keyboard selection, filtering and pinned pagination');
+   assert.deepEqual(errors,[]);
+   return;
+  }
   if(!baseline){
    assert(stats.initial<=201);assert.equal(await p.locator('[data-action=more]').count(),1);
    await go('more');assert.equal(await p.locator('.pick').count(),400);

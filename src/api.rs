@@ -41,6 +41,7 @@ pub struct ApiServer {
     pub host: String,
     pub port: u16,
     pub config: Arc<RwLock<crate::config::Config>>,
+    saved_yaml: Arc<std::sync::Mutex<Option<live_reload::SavedYaml>>>,
     pub config_path: PathBuf,
     pub profiles: ProfileStore,
     pub meow: Arc<tokio::sync::Mutex<MeowCore>>,
@@ -76,6 +77,9 @@ impl ApiServer {
             host: host.to_string(),
             port,
             config: Arc::new(RwLock::new(config)),
+            saved_yaml: Arc::new(std::sync::Mutex::new(live_reload::SavedYaml::new(
+                initial_yaml,
+            ))),
             config_path,
             profiles,
             meow: Arc::new(tokio::sync::Mutex::new(MeowCore::new())),
@@ -91,6 +95,7 @@ impl ApiServer {
             tun: Arc::clone(&self.tun),
             config_change: Arc::clone(&self.config_change),
             config: Arc::clone(&self.config),
+            saved_yaml: self.saved_yaml.clone(),
             config_path: self.config_path.clone(),
             profiles: self.profiles.clone(),
             meow: self.meow.clone(),
@@ -361,6 +366,7 @@ struct AppState {
     tun: Arc<crate::tun_state::TunState>,
     config_change: Arc<RwLock<()>>,
     config: Arc<RwLock<crate::config::Config>>,
+    saved_yaml: Arc<std::sync::Mutex<Option<live_reload::SavedYaml>>>,
     config_path: PathBuf,
     profiles: ProfileStore,
     meow: Arc<tokio::sync::Mutex<MeowCore>>,
@@ -1082,6 +1088,15 @@ async fn ui_connections(
     Query(query): Query<ConnectionQuery>,
 ) -> Result<axum::response::Response, ApiError> {
     let body = desktop_snapshot(&state, true, query.revision.as_deref()).await?;
+    // The connections page polls only this endpoint. Surface companion failures
+    // even on counter-only snapshots, keeping the normal byte response intact.
+    let warning = state.meow.lock().await.bridge().and_then(|b| b.warning());
+    if let Some(message) = warning {
+        let mut snapshot: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&body).map_err(internal_error)?;
+        snapshot.insert("compatWarning".into(), message.into());
+        return Ok(Json(snapshot).into_response());
+    }
     snapshot_response(body)
 }
 
@@ -1914,8 +1929,22 @@ async fn apply_with_commit(
         .check_exit(&config)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     // Large rule sets can take multiple scheduler ticks to serialize.
-    let (config, yaml) = tokio::task::spawn_blocking(move || {
-        serde_yaml::to_string(&config).map(|yaml| (config, yaml))
+    let saved = if matches!(source, ConfigSource::Mode) {
+        state
+            .saved_yaml
+            .lock()
+            .unwrap()
+            .map(|stamp| (stamp, state.config_path.clone()))
+    } else {
+        None
+    };
+    let (config, yaml, stamp) = tokio::task::spawn_blocking(move || {
+        let yaml = match saved.and_then(|(stamp, path)| stamp.with_mode(&path, &config.mode)) {
+            Some(yaml) => yaml,
+            None => serde_yaml::to_string(&config)?,
+        };
+        let stamp = live_reload::SavedYaml::new(&yaml);
+        Ok::<_, serde_yaml::Error>((config, yaml, stamp))
     })
     .await
     .map_err(internal_error)?
@@ -1943,6 +1972,7 @@ async fn apply_with_commit(
             {
                 live_reload::apply_mode(state, &config.mode, &yaml).await?;
                 *state.config.write().await = config;
+                *state.saved_yaml.lock().unwrap() = stamp;
                 return Ok(false);
             }
             if let Some(prepared) =
@@ -1960,6 +1990,7 @@ async fn apply_with_commit(
                     })
                     .await?;
                 *state.config.write().await = config;
+                *state.saved_yaml.lock().unwrap() = stamp;
                 return Ok(true);
             }
         }
@@ -2037,6 +2068,7 @@ async fn apply_with_commit(
         }
         return Err(error);
     }
+    *state.saved_yaml.lock().unwrap() = stamp;
     Ok(restart)
 }
 

@@ -47,29 +47,56 @@ async function upstream(label){
   const s=dgram.createSocket('udp4');
   try{const reply=once(s,'message',{signal:AbortSignal.timeout(4000)});s.send('hello',18889,host);return (await reply)[0].toString()}finally{s.close()}
  }
+ function measureKernel(){
+  if(!process.argv.includes('--resources'))return ()=>{};
+  const pid=Number(ps('(Get-CimInstance Win32_Process -Filter "Name=\'meow.exe\' AND ParentProcessId='+child.pid+'").ProcessId'));
+  assert(Number.isSafeInteger(pid)&&pid>0);
+  const sample=()=>Number(ps('(Get-Process -Id '+pid+').TotalProcessorTime.Ticks'))/10000;
+  const cpu=sample(),start=performance.now();
+  return packets=>{
+   const wall=performance.now()-start,ms=sample()-cpu;
+   console.log(JSON.stringify({kernel:{packets,cpuMs:+ms.toFixed(2),wallMs:+wall.toFixed(2),cpuUsPerPacket:+(ms*1000/packets).toFixed(2)}}));
+  };
+ }
  async function playback(){
   // Send at a fixed cadence independently of replies, as games do.
-  const s=dgram.createSocket('udp4'),sent=new Map(),samples=[];
-  const count=process.argv.includes('--long')?10200:1500,period=8;
+  const flows=process.argv.includes('--parallel')?8:1;
+  const sockets=Array.from({length:flows},()=>dgram.createSocket('udp4')),sent=new Map(),samples=[];
+  const rounds=process.argv.includes('--long')?10200:1500,count=rounds*flows,period=8;
+  const before=game.echoed(),other=normal.echoed();
+  let unexpected=0,malformed=0;
+  const packet=seq=>{
+   const data=Buffer.alloc(flows===1?160:[72,160,512,1280][seq%4],0x7b);
+   data.writeUInt32BE(seq);return data;
+  };
   try{
-   s.on('message',data=>{
-    const seq=data.readUInt32BE(),start=sent.get(seq);if(start===undefined)return;
-    samples.push(performance.now()-start);sent.delete(seq);
-   });
-   const start=performance.now();
-   for(let i=0;i<count;i++){
+   sockets.forEach((s,flow)=>s.on('message',data=>{
+    const at=performance.now();
+    if(data.length<4){malformed++;return}
+    const seq=data.readUInt32BE(),start=sent.get(seq);
+    if(start===undefined||seq%flows!==flow){unexpected++;return}
+    if(!data.equals(packet(seq)))malformed++;
+    samples.push(at-start);sent.delete(seq);
+   }));
+   const finishSample=measureKernel(),start=performance.now();
+   for(let i=0;i<rounds;i++){
     const wait=start+i*period-performance.now();
     if(wait>0)await sleep(wait);
-    const data=Buffer.alloc(160,0x7b);data.writeUInt32BE(i);
-    sent.set(i,performance.now());s.send(data,18894,host);
+    for(let flow=0;flow<flows;flow++){
+     const seq=i*flows+flow,data=packet(seq);
+     sent.set(seq,performance.now());sockets[flow].send(data,18894,host);
+    }
    }
    await sleep(250);samples.sort((a,b)=>a-b);
+   finishSample(count);
    assert(samples.length,'no game datagrams returned');
    const p=f=>+samples[Math.floor((samples.length-1)*f)].toFixed(3);
    const overdue=samples.filter(ms=>ms>=250).length;
-   console.log(JSON.stringify({gameRate:{sent:count,received:samples.length,overdue,median:p(.5),p95:p(.95),p99:p(.99),max:p(1)}}));
+   console.log(JSON.stringify({gameRate:{flows,sent:count,received:samples.length,overdue,unexpected,malformed,median:p(.5),p95:p(.95),p99:p(.99),max:p(1)}}));
+   assert.equal(unexpected,0);assert.equal(malformed,0);
+   assert.equal(game.echoed()-before,count);assert.equal(normal.echoed(),other);
    assert.equal(sent.size,0);assert.equal(overdue,0);
-  }finally{s.close()}
+  }finally{for(const s of sockets)s.close()}
  }
  async function benchmark(){
   const stats=times=>{
@@ -95,7 +122,8 @@ async function upstream(label){
   try{
    // A single lost datagram must be counted, not abort the entire run.
    // Discard late replies by sequence so they can't improve the next RTT.
-   const count=process.argv.includes('--paced')?1200:process.argv.includes('--long')?10200:2200;
+   const stress=process.argv.includes('--stress'),long=process.argv.includes('--long');
+   const count=process.argv.includes('--paced')?1200:stress?(long?500000:80000):long?10200:2200;
    const before=game.echoed();
    let steadyLost=0,late=0;
    const paced=process.argv.includes('--paced');
@@ -125,12 +153,14 @@ async function upstream(label){
     sock.on('message',onReply);
     const start=performance.now();sock.send(payload,18890,host,e=>{if(e)reject(e)});
    });
+   const finishSample=measureKernel();
    console.log('UDP steady');for(let n=0;n<count;n++){
     const ms=await receive(n);
     if(ms===null){steadyLost++;if(steadyLost>10)throw Error('repeated UDP loss at '+n)}
     else if(n>=200)steady.push(ms);
     if(paced)await spacing();
    }
+   finishSample(count);
    const upstreamLost=count-(game.echoed()-before);
    console.log('UDP bursts');for(let round=0;round<80;round++){
     const sent=new Map();
@@ -149,7 +179,7 @@ async function upstream(label){
     });
    }
    console.log(JSON.stringify({greeting:stats(greeting),first:stats(first),steady:stats(steady),burst:stats(burst),lost,steadyLost,upstreamLost,late,unreturned:lateReplies.size}));
-   assert.equal(lost,0);assert.equal(steadyLost,0);
+   assert.equal(lost,0);assert.equal(steadyLost,0);assert.equal(upstreamLost,0);
   }finally{sock.close()}
  }
  function ensureTestRoute(){
