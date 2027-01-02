@@ -140,11 +140,17 @@ async function freePort(){
   assert.equal(await p.locator('#toast').isVisible(),false,'No stale status after a check completed on another page');
   await screenshot('en-settings');
   const checked=Math.floor(Date.now()/1000);
+  const missing={uid:'missing',name:'HY2',type:'remote',usage:{checked,provider:'example.test'}};
+  await p.route('**/api/profiles/missing',r=>{
+   assert.equal(r.request().method(),'PATCH');
+   missing.plan=r.request().postDataJSON().plan;
+   return r.fulfill({status:204});
+  });
   await p.route('**/api/profiles',r=>r.fulfill({json:{current:'local',items:[
    {uid:'local',name:'Local',type:'local'},
    {uid:'sub',name:'Work',type:'remote',usage:{provider:'Example Network',checked,upload:1073741824,download:2147483648,total:4294967296,expire:1950000000}},
    {uid:'expired',name:'Travel',type:'remote',usage:{provider:'Metro',checked,upload:1,download:5000,total:4300,expire:1500000000}},
-   {uid:'missing',name:'Other',type:'remote',usage:{checked,provider:'example.test'}}
+   missing
   ]}}));
   for(const [code,title] of [['en','Overview'],['ja','概要'],['zh-TW','概覽'],['zh-CN','概览']]){
    if(code!=='en')await lang(code);
@@ -179,6 +185,34 @@ async function freePort(){
      assert.equal(await p.getAttribute('#profile-expired .quotaBar','aria-valuenow'),'100');
      assert.equal(await p.locator('#profile-expired .usage .danger').count(),2);
      assert.equal(await p.locator('#profile-missing .quotaBar,#profile-local .usage').count(),0);
+     assert.equal(await p.locator('#profile-sub [data-action=plan],#profile-local [data-action=plan]').count(),0);
+     if(code==='en')assert.match(await p.innerText('#profile-missing'),/No plan details from the provider/);
+     await go('plan');
+     assert.equal(await p.locator('#modal[open] input[type=datetime-local]').count(),1);
+     if(code==='en'){
+      assert.doesNotMatch(await p.innerText('#modal'),/[\u4e00-\u9fff]/);
+      await p.fill('#modal input[name=total]','-1');await p.click('#confirm');
+      assert.equal(await p.locator('#modal').isVisible(),true);
+      await p.fill('#modal input[name=total]','1.5');
+      await p.fill('#modal input[name=expire]','2031-06-09T21:05');
+      await p.click('#confirm');await wait();
+      assert.deepEqual(missing.plan,{total:1610612736,expire:new Date(2031,5,9,21,5).getTime()/1000});
+      assert.match(await p.innerText('#profile-missing'),/1\.5 GiB/);
+      assert.doesNotMatch(await p.innerText('#profile-missing'),/Not provided/);
+      assert.match(await p.innerText('#profile-missing'),/Usage unavailable/);
+      assert.equal(await p.locator('#profile-missing .quotaBar').count(),0);
+      Object.assign(missing.usage,{upload:0,download:805306368,expire:0});
+      await go('profiles');
+      assert.match(await p.innerText('#profile-missing'),/No expiry set/);
+      assert.equal(await p.getAttribute('#profile-missing .quotaBar','aria-valuenow'),'50');
+      await go('plan');
+      assert.equal(await p.inputValue('#modal input[name=expire]'),'2031-06-09T21:05');
+      await p.fill('#modal input[name=total]','');await p.fill('#modal input[name=expire]','');
+      await p.click('#confirm');await wait();
+      assert.deepEqual(missing.plan,{total:null,expire:null});
+      assert.doesNotMatch(await p.innerText('#profile-missing'),/1\.5 GiB/);
+      console.log('PASS manual limits and local expiry, missing usage, provider priority, clearing and input validation');
+     }else await go('cancel');
      await screenshot(code+'-profiles');await go('import');await go('cancel')
     }
     if(a==='apps'){await go('appMode');await screenshot(code+'-apps')}

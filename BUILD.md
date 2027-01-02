@@ -52,7 +52,7 @@ node verify-app-routing.cjs
 cargo test --locked --release --target x86_64-pc-windows-msvc --manifest-path .\meow-rs-core\meow-proxy-0.32.0\Cargo.toml --lib --features masque,trusttunnel-h3 -- 'masque::loopback_test' 'vless::encryption::loopback_tests' 'vmess::' --test-threads=1
 ```
 
-订阅测试也可直接运行 `node verify-config.cjs <解压目录>`。它使用本机 HTTP 服务模拟订阅，检查 DNS 和策略组字段、重复或已占用的端口、活动订阅保护、更新失败回滚、下载选项保留和清除订阅地址。无需提供真实订阅，也不会启用系统代理或 TUN。
+订阅测试也可直接运行 `node verify-config.cjs <解压目录>`。它使用本机 HTTP 服务模拟订阅，检查 DNS 和策略组字段、重复或已占用的端口、活动订阅保护、更新失败回滚、下载选项保留和清除订阅地址。Hysteria 2 样例还会验证手动套餐信息与提供商数据分开保存、更换链接后清空。无需提供真实订阅，也不会启用系统代理或 TUN。
 
 安装好 Node.js 的 Playwright 模块和 Microsoft Edge 后，可运行 `node verify-preferences.cjs`。该脚本使用独立的本机管理端口，检查四种语言、偏好持久化、启动检查和更新提示。添加 `--live` 时请显式传入程序目录，例如 `node verify-preferences.cjs clash-meow-windows-x64 --live`，以同时验证 GitHub 发布接口。
 

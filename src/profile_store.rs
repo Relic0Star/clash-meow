@@ -19,6 +19,8 @@ pub struct ProfileInfo {
     pub option: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::subscription::Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::subscription::Plan>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -91,6 +93,7 @@ impl ProfileStore {
         name: Option<&str>,
         url: Option<&str>,
         option: Option<serde_json::Value>,
+        plan: Option<crate::subscription::Plan>,
     ) -> Result<(), String> {
         let mut index = self.read_index()?;
         let profile = index
@@ -109,11 +112,28 @@ impl ProfileStore {
             let url = url.trim();
             if profile.url.as_deref() != Some(url) {
                 profile.usage = None;
+                profile.plan = None;
             }
             profile.url = (!url.is_empty()).then(|| url.to_owned());
         }
         if option.is_some() {
             profile.option = option;
+        }
+        if let Some(plan) = plan {
+            if profile.url.is_none() {
+                return Err("只能为远程订阅补填套餐".into());
+            }
+            // Bytes must round-trip through JS, and the calendar ends at year 9999.
+            if plan
+                .total
+                .is_some_and(|n| !(1..=9_007_199_254_740_991).contains(&n))
+                || plan
+                    .expire
+                    .is_some_and(|n| !(1..=253_402_300_799).contains(&n))
+            {
+                return Err("流量上限或到期时间无效".into());
+            }
+            profile.plan = (plan.total.is_some() || plan.expire.is_some()).then_some(plan);
         }
         self.save_index(&index)
     }
@@ -179,6 +199,7 @@ impl ProfileStore {
             url,
             option,
             usage,
+            plan: None,
         };
         if index.active.is_none() {
             index.active = Some(id);

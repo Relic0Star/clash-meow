@@ -1358,6 +1358,7 @@ async fn list_profiles(
                 "file": profile.file,
                 "selected": [],
                 "usage": profile.usage,
+                "plan": profile.plan,
                 "updated": profile.usage.as_ref().map(|s|s.checked),
                 "option": profile.option.unwrap_or_else(|| serde_json::json!({"allow_auto_update":true})),
                 "home": null,
@@ -1400,13 +1401,18 @@ struct ProfilePatch {
     name: Option<String>,
     url: Option<String>,
     option: Option<serde_json::Value>,
+    plan: Option<crate::subscription::Plan>,
 }
 
 async fn patch_profile(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<ProfilePatch>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    if payload.plan.is_some() && !privacy::local_origin(&headers, state.manager_port) {
+        return Err((StatusCode::FORBIDDEN, "请从本机设置页面操作".into()));
+    }
     if let Some(url) = payload.url.as_deref().map(str::trim) {
         if !url.is_empty() {
             transport::source(url)?;
@@ -1421,8 +1427,9 @@ async fn patch_profile(
             payload.name.as_deref(),
             payload.url.as_deref(),
             payload.option,
+            payload.plan,
         )
-        .map_err(internal_error)?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

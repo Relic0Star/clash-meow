@@ -186,7 +186,8 @@ aside{min-height:0;overflow-y:auto}
 .quotaBar{height:6px;background:#eaf0ef;border-radius:5px;overflow:hidden;margin:15px 0 10px}
 .quotaBar i{display:block;height:100%;background:var(--accent);border-radius:inherit}
 .quotaBar.full i{background:#c04d47}
-.usageDetails{display:flex;justify-content:space-between;flex-wrap:wrap;gap:5px 16px;margin-top:10px}
+.usageDetails{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:5px 16px;margin-top:10px}
+.usageDetails button{color:var(--accent);padding:5px 10px;border-radius:8px}
 @media(max-width:650px){.profileCard>.row{align-items:flex-start;flex-direction:column}.profileCard .tools{max-width:100%}}
 
 /* One local sheet supplies consistent, high-DPI flags even without emoji fonts. */

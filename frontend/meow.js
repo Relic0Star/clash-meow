@@ -1122,18 +1122,41 @@ function quotaDate(seconds){
  return d.toLocaleString(document.documentElement.lang,{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 }
 function usageView(p){
- const u=p.usage,failed=usageFailures.has(p.uid);
- if(!u)return '<small>'+tr(failed?'获取失败，请点击更新':p.option?.allow_auto_update===false?'未提供':'正在获取订阅信息…')+'</small>';
+ const u=p.usage||{},failed=usageFailures.has(p.uid);
+ const edit=p.plan||u.total==null||u.expire==null?btn('plan',tr(p.plan?'编辑套餐':'补填套餐'),p.uid):'';
+ const status=failed?tr('获取失败，请点击更新'):!p.usage&&p.option?.allow_auto_update!==false?tr('正在获取订阅信息…'):'';
+ if(!p.usage&&!p.plan)return `<small class="usageDetails">${status||tr('未提供')}${edit}</small>`;
+ const total=u.total??p.plan?.total,expire=u.expire??p.plan?.expire;
+ const manual=key=>u[key]==null&&p.plan?.[key]!=null?' · '+tr('手动'):'';
+ const noTraffic=u.upload==null&&u.download==null;
+ const noPlan=noTraffic&&total==null&&expire==null;
+ const traffic=noTraffic?tr(noPlan?'服务商未提供套餐信息':'用量暂不可用'):`${tr('上传')} ${quotaBytes(u.upload)}　${tr('下载')} ${quotaBytes(u.download)}`;
+ const checked=[status,u.checked&&tr('上次查询')+' '+quotaDate(u.checked)].filter(Boolean).join(' · ');
+ const details=`<small class="usageDetails"><span>${traffic}</span><span>${checked}</span>${edit}</small>`;
+ if(noPlan)return details;
  const used=u.upload!=null&&u.download!=null?u.upload+u.download:null;
- const ratio=used!=null&&u.total>0?100*used/u.total:null;
- const expired=u.expire>0&&u.expire*1000<Date.now();
- const expiry=u.expire===0?tr('未设到期时间'):quotaDate(u.expire);
+ const ratio=used!=null&&total>0?100*used/total:null;
+ const expired=expire>0&&expire*1000<Date.now();
+ const expiry=expire===0?tr('未设到期时间'):quotaDate(expire);
  return `<div class="usageStats">
-  <div><small>${tr('已用流量')} / ${tr('流量上限')}</small><strong>${quotaBytes(used)} <span>/ ${quotaBytes(u.total)}</span></strong></div>
-  ${ratio==null?'':`<div><small>${tr('剩余流量')}</small><strong class="${ratio>=100?'danger':''}">${quotaBytes(Math.max(0,u.total-used))}</strong></div>`}
-  <div><small>${tr('到期时间')}</small><strong class="${expired?'danger':''}">${expiry}${expired?' · '+tr('已到期'):''}</strong></div>
+  <div><small>${used==null?'':tr('已用流量')+' / '}${tr('流量上限')}${manual('total')}</small>
+   <strong>${used==null?quotaBytes(total):`${quotaBytes(used)} <span>/ ${quotaBytes(total)}</span>`}</strong></div>
+  ${ratio==null?'':`<div><small>${tr('剩余流量')}</small><strong class="${ratio>=100?'danger':''}">${quotaBytes(Math.max(0,total-used))}</strong></div>`}
+  <div><small>${tr('到期时间')}${manual('expire')}</small><strong class="${expired?'danger':''}">${expiry}${expired?' · '+tr('已到期'):''}</strong></div>
  </div>${ratio==null?'':`<div class="quotaBar ${ratio>=100?'full':''}" role="progressbar" aria-label="${tr('已用流量')}" aria-valuenow="${Math.min(100,Math.round(ratio))}"><i style="width:${Math.min(100,ratio)}%"></i></div>`}
- <small class="usageDetails"><span>${tr('上传')} ${quotaBytes(u.upload)}　${tr('下载')} ${quotaBytes(u.download)}</span><span>${failed?tr('获取失败，请点击更新')+' · ':''}${tr('上次查询')} ${quotaDate(u.checked)}</span></small>`;
+ ${details}`;
+}
+function editPlan(p){
+ const gib=1024**3,plan=p.plan||{};
+ const date=new Date(plan.expire*1000);
+ const local=plan.expire?new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16):'';
+ dialog(tr(p.plan?'编辑套餐':'补填套餐'),`<small>${tr('仅保存在本机，订阅未提供时才显示。留空并保存可清除对应项。')}</small>
+  <label>${tr('流量上限')} (GiB)<input name="total" type="number" min="0.01" max="8388607" step="0.01" value="${plan.total?Number((plan.total/gib).toFixed(2)):''}"></label>
+  <label>${tr('到期时间')} · ${tr('本机时间')}<input name="expire" type="datetime-local" min="1970-01-02T00:00" max="9999-12-31T23:59" value="${local}"></label>`,tr('保存'),async data=>{
+   const total=data.get('total'),expire=data.get('expire');
+   await send(profilePath(p.uid),'PATCH',{plan:{total:total?Math.round(Number(total)*gib):null,expire:expire?new Date(expire).getTime()/1000:null}});
+   await refresh();
+ });
 }
 function profileCard(p){
  const active=p.uid===profiles.current,remote=p.type==='remote';
@@ -1553,6 +1576,7 @@ async function action(a,v){
  if(a==='close'||a==='clear')return confirmAction(names[page],a==='close'?tr('断开全部活动连接？'):tr('清空当前内核日志？'),async()=>{
   if(a==='close')await send('/api/core/connections/close','DELETE');else await send('/api/logs/clear');await refresh();
  });
+ if(a==='plan')return editPlan(profiles.items.find(p=>p.uid===v));
  if(a==='delete')return confirmAction(tr('删除配置'),tr('删除后无法恢复，确定继续？'),()=>profileAction(a,v));
  if(a==='activate'||a==='update')return startChange(a,()=>profileAction(a,v));
  if(a==='import'||a==='local'){

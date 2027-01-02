@@ -37,7 +37,7 @@ async function unused(){const s=net.createServer(),p=await listen(s);await new P
  fs.writeFileSync(file,startup);
  const child=spawn(path.join(dir,'clash-meow.exe'),['--headless','--config',file,'--api-port',String(manager)],{cwd,env:{...process.env,LOCALAPPDATA:cwd},windowsHide:true,stdio:'ignore'});
  const api=async(route,method='GET',body)=>{
-  const r=await fetch(origin+route,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(40000)});
+  const r=await fetch(origin+route,{method,headers:{'content-type':'application/json',origin},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(40000)});
   const t=await r.text();if(!r.ok)throw Error(r.status+' '+t.slice(0,160));return t?JSON.parse(t):null;
  };
  const profiles=()=>api('/api/profiles'),boot=()=>api('/api/core/start','POST');
@@ -191,6 +191,41 @@ async function unused(){const s=net.createServer(),p=await listen(s);await new P
   const local=(await profiles()).items.find(p=>p.uid===second);
   assert.equal(local.type,'local');assert(!local.url);assert.equal(local.usage,null);
   console.log('PASS failed and successful remote refresh, saved network options, metadata isolation and URL removal');
+  if(!process.argv.includes('--baseline')){
+   remote=conf.replace('type: http, server: 127.0.0.1, port: 1','type: hysteria2, server: 127.0.0.1, port: 443, password: test, up: 20, down: 100');
+   usage='';
+   const hy=(await api('/api/profiles','POST',{name:'HY2',url})).id.id;
+   const route='/api/profiles/'+hy,entry=async()=>(await profiles()).items.find(p=>p.uid===hy);
+   const plan={total:1610612736,expire:1950000000};
+   const original=await content(hy);
+   assert.match(original,/hysteria2/);
+   assert.equal((await entry()).usage.total,null);assert.equal((await entry()).usage.expire,null);
+   const cross=await fetch(origin+route,{method:'PATCH',headers:{'content-type':'application/json',origin:'https://example.invalid'},body:JSON.stringify({plan})});
+   assert.equal(cross.status,403);assert.equal((await entry()).plan,null);
+   await api(route,'PATCH',{plan});
+   assert.deepEqual((await entry()).plan,plan);
+   await assert.rejects(api(route,'PATCH',{plan:{total:0}}),/400/);
+   await assert.rejects(api(route,'PATCH',{plan:{expire:1950000000000}}),/400/);
+   await assert.rejects(api(route,'PATCH',{plan:{upload:128}}),/422/);
+   await assert.rejects(api('/api/profiles/'+second,'PATCH',{plan}),/400/);
+   usage='upload=3; download=2; expire=0';
+   await api(route+'/usage','POST',null);
+   const partial=await entry();
+   assert.equal(partial.usage.total,null);assert.equal(partial.usage.expire,0);assert.deepEqual(partial.plan,plan);
+   usage='total=4294967296; expire=1960000000';
+   await api(route+'/update','POST',{});
+   const full=await entry();
+   assert.equal(full.usage.total,4294967296);assert.equal(full.usage.expire,1960000000);assert.deepEqual(full.plan,plan);
+   assert.equal(await content(hy),original);
+   usage='';remote+='# renew\n';
+   await api(route+'/update','POST',{});await api(route,'PATCH',{name:'HY2 renamed'});
+   assert.deepEqual((await entry()).plan,plan);assert.equal((await entry()).usage.total,null);
+   await api(route,'PATCH',{plan:{total:null,expire:null}});assert.equal((await entry()).plan,null);
+   await api(route,'PATCH',{plan});await api(route,'PATCH',{url:url+'?new'});
+   assert.equal((await entry()).plan,null);assert.equal((await entry()).usage,null);
+   await check(second);
+   console.log('PASS Hysteria 2 local plan, separate provider data, validation, refresh, clearing and URL isolation');
+  }
  }finally{
   if(owned)await api('/api/core/stop','POST').catch(()=>{});
   if(child.exitCode===null){const end=once(child,'exit');child.kill();await end}
